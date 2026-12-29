@@ -3,6 +3,6 @@ Package {
     name: "digup"
     version: "0.1.0"
     entry: "digup.main"
-    caps: [.Fs, .Env, .Stdio, .Clock]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
 }

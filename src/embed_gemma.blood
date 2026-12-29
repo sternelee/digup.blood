@@ -163,74 +163,87 @@ pub fn apply_rope(mut x: buf<f32>, n_tokens: u64, n_heads: u64, head_dim: u64, n
 }
 
 /// Non-causal attention (scale 1.0): every query attends to all tokens, or within
-/// +-n_swa/2 for sliding-window layers. q is [T][n_head*head_dim], k/v [T][n_kv*head_dim],
-/// out is [T][n_head*head_dim].
-pub fn attention(q: buf<f32>, k: buf<f32>, v: buf<f32>, n_tokens: u64, n_head: u64, n_kv: u64, head_dim: u64, swa: bool, n_swa: u64, mut out: buf<f32>) {
+/// +-n_swa/2 for sliding-window layers. Parallel over query tokens, each worker writing its
+/// own token chunk of out. q is [T][n_head*head_dim], k/v [T][n_kv*head_dim].
+pub fn attention_par(q: buf<f32>, k: buf<f32>, v: buf<f32>, n_tokens: u64, n_head: u64, n_kv: u64, head_dim: u64, swa: bool, n_swa: u64, mut out: buf<f32>) needs { std.tasks.Tasks } {
     let group = n_head / n_kv
     let half_win = n_swa / 2
-    let scores: buf<f32> = std.buf.filled(n_tokens, 0.0f32)
     let qs: [f32] = q.slice(0, q.len())
     let ks: [f32] = k.slice(0, k.len())
     let vs: [f32] = v.slice(0, v.len())
+    let row_len = n_head * head_dim
+    let width = std.tasks.Tasks.width()
+    let w = if width == 0u64 { 1u64 } else { width }
+    let chunk_tokens = (n_tokens + w - 1u64) / w
+    let chunk_len = chunk_tokens * row_len
     let outs: [f32] = out.slice_mut(0, out.len())
-    let t1: u64 = 0
-    while t1 < n_tokens {
-        let lo: u64 = if swa { if t1 > half_win { t1 - half_win } else { 0 } } else { 0 }
-        let hi: u64 = if swa { if t1 + half_win >= n_tokens { n_tokens - 1 } else { t1 + half_win } } else { n_tokens - 1 }
-        let h: u64 = 0
-        while h < n_head {
-            let kvh = h / group
-            let qb = t1 * (n_head * head_dim) + h * head_dim
-            // Scores.
-            let t0: u64 = lo
-            let mx: f32 = -1.0e30f32
-            while t0 <= hi {
-                let kb = t0 * (n_kv * head_dim) + kvh * head_dim
-                let dot = dot_f32(qs, qb, ks, kb, head_dim)
-                scores.set(t0, dot)
-                if dot > mx { mx = dot }
-                t0 += 1
-            }
-            // Softmax.
-            let sum: f32 = 0.0f32
-            let t1i: u64 = lo
-            while t1i <= hi {
-                let e = std.f32.exp(scores.get(t1i) - mx)
-                scores.set(t1i, e)
-                sum += e
-                t1i += 1
-            }
-            let inv = 1.0f32 / sum
-            // Weighted sum of V into out head (SIMD over head_dim).
-            let j8: u64 = 0
-            while j8 + 8 <= head_dim {
-                let acc = std.simd.f32x8.splat(0.0f32)
-                let t2: u64 = lo
-                while t2 <= hi {
-                    let vb = t2 * (n_kv * head_dim) + kvh * head_dim
-                    let w = scores.get(t2) * inv
-                    let vv = std.simd.f32x8.load_slice(vs, vb + j8)
-                    acc = std.simd.f32x8.fma(std.simd.f32x8.splat(w), vv, acc)
-                    t2 += 1
+    std.tasks.par_for_chunks_mut(mut outs, chunk_len, |chunk_index: u64, mut chunk: [f32]| -> () {
+        let scores: buf<f32> = std.buf.filled(n_tokens, 0.0f32)
+        let rows = chunk.len() / row_len
+        let t0 = chunk_index * chunk_tokens
+        let lt: u64 = 0
+        while lt < rows {
+            let t1 = t0 + lt
+            let lo: u64 = if swa { if t1 > half_win { t1 - half_win } else { 0u64 } } else { 0u64 }
+            let hi: u64 = if swa { if t1 + half_win >= n_tokens { n_tokens - 1u64 } else { t1 + half_win } } else { n_tokens - 1u64 }
+            let h: u64 = 0
+            while h < n_head {
+                let kvh = h / group
+                let qb = t1 * row_len + h * head_dim
+                let st0: u64 = lo
+                let mx: f32 = -1.0e30f32
+                while st0 <= hi {
+                    let kb = st0 * (n_kv * head_dim) + kvh * head_dim
+                    let dot = dot_f32(qs, qb, ks, kb, head_dim)
+                    scores.set(st0, dot)
+                    if dot > mx { mx = dot }
+                    st0 += 1
                 }
-                std.simd.f32x8.store_slice(acc, mut outs, qb + j8)
-                j8 += 8
-            }
-            while j8 < head_dim {
-                let acc2: f32 = 0.0f32
-                let t3: u64 = lo
-                while t3 <= hi {
-                    let vb2 = t3 * (n_kv * head_dim) + kvh * head_dim
-                    acc2 += scores.get(t3) * inv * vs[vb2 + j8]
-                    t3 += 1
+                let sum: f32 = 0.0f32
+                let st1: u64 = lo
+                while st1 <= hi {
+                    let e = std.f32.exp(scores.get(st1) - mx)
+                    scores.set(st1, e)
+                    sum += e
+                    st1 += 1
                 }
-                outs[qb + j8] = acc2
-                j8 += 1
+                let inv = 1.0f32 / sum
+                let lb = lt * row_len + h * head_dim
+                let j8: u64 = 0
+                while j8 + 8 <= head_dim {
+                    let acc = std.simd.f32x8.splat(0.0f32)
+                    let t2: u64 = lo
+                    while t2 <= hi {
+                        let vb = t2 * (n_kv * head_dim) + kvh * head_dim
+                        let wv = scores.get(t2) * inv
+                        let vv = std.simd.f32x8.load_slice(vs, vb + j8)
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(wv), vv, acc)
+                        t2 += 1
+                    }
+                    let lanes: [f32; 8] = std.simd.f32x8.to_array(acc)
+                    let li: u64 = 0
+                    while li < 8 {
+                        chunk[lb + j8 + li] = lanes[li]
+                        li += 1
+                    }
+                    j8 += 8
+                }
+                while j8 < head_dim {
+                    let acc2: f32 = 0.0f32
+                    let t3: u64 = lo
+                    while t3 <= hi {
+                        let vb2 = t3 * (n_kv * head_dim) + kvh * head_dim
+                        acc2 += scores.get(t3) * inv * vs[vb2 + j8]
+                        t3 += 1
+                    }
+                    chunk[lb + j8] = acc2
+                    j8 += 1
+                }
+                h += 1
             }
-            h += 1
+            lt += 1
         }
-        t1 += 1
-    }
+    })
 }
 
 /// Mean-pools token outputs and L2-normalizes them.
@@ -263,8 +276,43 @@ priv fn mean_pool_l2(out: buf<f32>, n_tokens: u64, dim: u64) -> Vec<f32> {
     outv
 }
 
+/// Cached-weight matmul: y[t][o] = W[o] . x[t], parallel over tokens (each worker writes
+/// its own token chunk of y). Dot accumulation keeps dot_f32's f32x8 order.
+pub fn linear_f32_par(flat: [f32], start: u64, x: [f32], n_tokens: u64, n_in: u64, n_out: u64, mut y: [f32]) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let w = if width == 0u64 { 1u64 } else { width }
+    let chunk_tokens = (n_tokens + w - 1u64) / w
+    let chunk_len = chunk_tokens * n_out
+    std.tasks.par_for_chunks_mut(mut y, chunk_len, |chunk_index: u64, mut chunk: [f32]| -> () {
+        let rows = chunk.len() / n_out
+        let t0 = chunk_index * chunk_tokens
+        let lt: u64 = 0
+        while lt < rows {
+            let xb = (t0 + lt) * n_in
+            let o: u64 = 0
+            while o < n_out {
+                let acc = dot_f32(flat, start + o * n_in, x, xb, n_in)
+                chunk[lt * n_out + o] = acc
+                o += 1
+            }
+            lt += 1
+        }
+    })
+}
+
+/// Parallel linear layer using the dequantized weight cache.
+pub fn linear_cached_par(cache: WeightCache, name: str, x: buf<f32>, n_tokens: u64, n_in: u64, n_out: u64, mut y: buf<f32>) needs { std.tasks.Tasks } {
+    let idx = cache_find(cache, name)
+    if idx < 0i64 { return }
+    let iu = idx.to_u64()
+    let flat: [f32] = cache.flat.slice(0, cache.flat.len())
+    let xs: [f32] = x.slice(0, x.len())
+    let ys: [f32] = y.slice_mut(0, y.len())
+    linear_f32_par(flat, cache.starts[iu], xs, n_tokens, n_in, n_out, mut ys)
+}
+
 /// Embeds token ids (already including BOS/EOS) into one L2-normalized 768-d vector.
-pub fn embed_tokens(g: Gguf, tokens: [u32]) -> Vec<f32> {
+pub fn embed_tokens(g: Gguf, cache: WeightCache, tokens: [u32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let T = tokens.len()
     let H = g.n_embd.to_u64()
     let NL = g.n_layer.to_u64()
@@ -290,7 +338,7 @@ pub fn embed_tokens(g: Gguf, tokens: [u32]) -> Vec<f32> {
     }
     // 2. Per-layer inputs: project, scale 1/sqrt(H), reshape [T][NL][H], RMSNorm(H).
     let pA: buf<f32> = std.buf.filled(T * NL * H, 0.0f32)
-    linear_bf16(g, "per_layer_model_proj.weight", x, T, H, NL * H, mut pA)
+    linear_cached_par(cache, "per_layer_model_proj.weight", x, T, H, NL * H, mut pA)
     let inv_sqrt = 1.0f32 / sqrt_h
     let pa_i: u64 = 0
     while pa_i < T * NL * H {
@@ -315,11 +363,11 @@ pub fn embed_tokens(g: Gguf, tokens: [u32]) -> Vec<f32> {
         rms_norm_blocks(g, tensor_offset(g, "${pre}attn_norm.weight"), true, x, T, 1, H, mut an)
         // Q, K, V.
         let q: buf<f32> = std.buf.filled(T * n_head * head_dim, 0.0f32)
-        linear_q8(g, "${pre}attn_q.weight", an, T, H, n_head * head_dim, mut q)
+        linear_cached_par(cache, "${pre}attn_q.weight", an, T, H, n_head * head_dim, mut q)
         let k: buf<f32> = std.buf.filled(T * n_kv * head_dim, 0.0f32)
-        linear_q8(g, "${pre}attn_k.weight", an, T, H, n_kv * head_dim, mut k)
+        linear_cached_par(cache, "${pre}attn_k.weight", an, T, H, n_kv * head_dim, mut k)
         let v: buf<f32> = std.buf.filled(T * n_kv * head_dim, 0.0f32)
-        linear_q8(g, "${pre}attn_v.weight", an, T, H, n_kv * head_dim, mut v)
+        linear_cached_par(cache, "${pre}attn_v.weight", an, T, H, n_kv * head_dim, mut v)
         // Q/K norm with weights, V norm without.
         let qn: buf<f32> = std.buf.filled(T * n_head * head_dim, 0.0f32)
         rms_norm_blocks(g, tensor_offset(g, "${pre}attn_q_norm.weight"), true, q, T, n_head, head_dim, mut qn)
@@ -333,9 +381,9 @@ pub fn embed_tokens(g: Gguf, tokens: [u32]) -> Vec<f32> {
         apply_rope(mut kn, T, n_kv, head_dim, n_rot, invf)
         // Attention.
         let ah: buf<f32> = std.buf.filled(T * n_head * head_dim, 0.0f32)
-        attention(qn, kn, vn, T, n_head, n_kv, head_dim, swa, g.n_swa.to_u64(), mut ah)
+        attention_par(qn, kn, vn, T, n_head, n_kv, head_dim, swa, g.n_swa.to_u64(), mut ah)
         let ao: buf<f32> = std.buf.filled(T * H, 0.0f32)
-        linear_q8(g, "${pre}attn_output.weight", ah, T, n_head * head_dim, H, mut ao)
+        linear_cached_par(cache, "${pre}attn_output.weight", ah, T, n_head * head_dim, H, mut ao)
         // Post-attention norm + residual.
         let pa: buf<f32> = std.buf.filled(T * H, 0.0f32)
         rms_norm_blocks(g, tensor_offset(g, "${pre}post_attention_norm.weight"), true, ao, T, 1, H, mut pa)
@@ -349,16 +397,16 @@ pub fn embed_tokens(g: Gguf, tokens: [u32]) -> Vec<f32> {
         let fnn: buf<f32> = std.buf.filled(T * H, 0.0f32)
         rms_norm_blocks(g, tensor_offset(g, "${pre}ffn_norm.weight"), true, ares, T, 1, H, mut fnn)
         let gate: buf<f32> = std.buf.filled(T * FF, 0.0f32)
-        linear_q8(g, "${pre}ffn_gate.weight", fnn, T, H, FF, mut gate)
+        linear_cached_par(cache, "${pre}ffn_gate.weight", fnn, T, H, FF, mut gate)
         let up: buf<f32> = std.buf.filled(T * FF, 0.0f32)
-        linear_q8(g, "${pre}ffn_up.weight", fnn, T, H, FF, mut up)
+        linear_cached_par(cache, "${pre}ffn_up.weight", fnn, T, H, FF, mut up)
         let gi: u64 = 0
         while gi < T * FF {
             gate.set(gi, gelu_tanh(gate.get(gi)) * up.get(gi))
             gi += 1
         }
         let down: buf<f32> = std.buf.filled(T * H, 0.0f32)
-        linear_q8(g, "${pre}ffn_down.weight", gate, T, FF, H, mut down)
+        linear_cached_par(cache, "${pre}ffn_down.weight", gate, T, FF, H, mut down)
         let pf: buf<f32> = std.buf.filled(T * H, 0.0f32)
         rms_norm_blocks(g, tensor_offset(g, "${pre}post_ffw_norm.weight"), true, down, T, 1, H, mut pf)
         let hres: buf<f32> = std.buf.filled(T * H, 0.0f32)
@@ -369,7 +417,7 @@ pub fn embed_tokens(g: Gguf, tokens: [u32]) -> Vec<f32> {
         }
         // Per-layer embedding.
         let pg: buf<f32> = std.buf.filled(T * H, 0.0f32)
-        linear_q8(g, "${pre}inp_gate.weight", hres, T, H, H, mut pg)
+        linear_cached_par(cache, "${pre}inp_gate.weight", hres, T, H, H, mut pg)
         let t2: u64 = 0
         while t2 < T {
             let jj: u64 = 0
@@ -382,7 +430,7 @@ pub fn embed_tokens(g: Gguf, tokens: [u32]) -> Vec<f32> {
             t2 += 1
         }
         let pproj: buf<f32> = std.buf.filled(T * H, 0.0f32)
-        linear_q8(g, "${pre}proj.weight", pg, T, H, H, mut pproj)
+        linear_cached_par(cache, "${pre}proj.weight", pg, T, H, H, mut pproj)
         let pnorm: buf<f32> = std.buf.filled(T * H, 0.0f32)
         rms_norm_blocks(g, tensor_offset(g, "${pre}post_norm.weight"), true, pproj, T, 1, H, mut pnorm)
         let oscale = std.f32.from_bits(le_u32(g.bytes, tensor_offset(g, "${pre}layer_output_scale.weight")))
@@ -399,12 +447,12 @@ pub fn embed_tokens(g: Gguf, tokens: [u32]) -> Vec<f32> {
     let fnorm: buf<f32> = std.buf.filled(T * H, 0.0f32)
     rms_norm_blocks(g, tensor_offset(g, "output_norm.weight"), true, x, T, 1, H, mut fnorm)
     let out: buf<f32> = std.buf.filled(T * OUTF, 0.0f32)
-    linear_q8(g, "output.weight", fnorm, T, H, OUTF, mut out)
+    linear_cached_par(cache, "output.weight", fnorm, T, H, OUTF, mut out)
     mean_pool_l2(out, T, OUTF)
 }
 
 /// Embeds plain text: tokenize (BOS/EOS included), run the text model, pool and normalize.
-pub fn embed_text(g: Gguf, text: str) -> Vec<f32> {
+pub fn embed_text(g: Gguf, cache: WeightCache, text: str) -> Vec<f32> needs { std.tasks.Tasks } {
     let ids = tokenize_text(g, text)
-    embed_tokens(g, ids.view_of())
+    embed_tokens(g, cache, ids.view_of())
 }

@@ -1,0 +1,92 @@
+/// Dequantized f32 cache for the EmbeddingGemma 2 text model weights. All Q8_0 and BF16
+/// matrices except token_embd (rows are dequantized on demand) are dequantized once into one
+/// contiguous buffer, so repeated forward runs skip Q8_0 decoding and worker threads read
+/// plain f32 rows.
+namespace digup
+
+pub struct WeightCache {
+    pub flat: buf<f32>,
+    pub names: Vec<str>,
+    pub starts: Vec<u64>,
+    pub n_ins: Vec<u64>,
+    pub n_outs: Vec<u64>,
+}
+
+pub fn build_weight_cache(g: Gguf) -> WeightCache {
+    let gb: [u8] = g.bytes
+    let total: u64 = 0u64
+    let i: u64 = 0
+    while i < g.tensors.len() {
+        let m = g.metas[i]
+        let name = g.tensors[i]
+        if name != "token_embd.weight" && (m.ty == 8u32 || m.ty == 30u32) {
+            let n_in = m.d0
+            let n_out = if m.d1 == 0u64 { 1u64 } else { m.d1 }
+            total += n_in * n_out
+        }
+        i += 1
+    }
+    let flat: buf<f32> = std.buf.filled(total, 0.0f32)
+    let cache = WeightCache { flat, names: [], starts: [], n_ins: [], n_outs: [] }
+    let cursor: u64 = 0u64
+    let j: u64 = 0
+    while j < g.tensors.len() {
+        let m = g.metas[j]
+        let name = g.tensors[j]
+        if name != "token_embd.weight" && (m.ty == 8u32 || m.ty == 30u32) {
+            let n_in = m.d0
+            let n_out = if m.d1 == 0u64 { 1u64 } else { m.d1 }
+            cache.names.push(name.clone())
+            cache.starts.push(cursor)
+            cache.n_ins.push(n_in)
+            cache.n_outs.push(n_out)
+            let off = g.data_start + m.offset
+            if m.ty == 8u32 {
+                let row_bytes = (n_in / 32) * 34
+                let o: u64 = 0
+                while o < n_out {
+                    let row_off = off + o * row_bytes
+                    let base = cursor + o * n_in
+                    let bi: u64 = 0
+                    while bi < n_in / 32 {
+                        let bp = row_off + bi * 34
+                        let d = f16_to_f32(le_u16(gb, bp))
+                        let k: u64 = 0
+                        while k < 32 {
+                            let qv = gb[bp + 2 + k]
+                            let qf: f32 = if qv >= 128u8 { qv.to_f32() - 256.0f32 } else { qv.to_f32() }
+                            cache.flat.set(base + bi * 32 + k, qf * d)
+                            k += 1
+                        }
+                        bi += 1
+                    }
+                    o += 1
+                }
+            } else {
+                let o: u64 = 0
+                while o < n_out {
+                    let rp = off + o * n_in * 2
+                    let base = cursor + o * n_in
+                    let k: u64 = 0
+                    while k < n_in {
+                        cache.flat.set(base + k, bf16_to_f32(le_u16(gb, rp + k * 2)))
+                        k += 1
+                    }
+                    o += 1
+                }
+            }
+            cursor += n_in * n_out
+        }
+        j += 1
+    }
+    cache
+}
+
+pub fn cache_find(c: WeightCache, name: str) -> i64 {
+    let i: u64 = 0
+    while i < c.names.len() {
+        if c.names[i] == name { return i.to_i64() }
+        i += 1
+    }
+    -1i64
+}
