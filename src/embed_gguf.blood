@@ -89,6 +89,54 @@ pub fn bf16_to_f32(h: u16) -> f32 {
     std.f32.from_bits(h.to_u32() << 16)
 }
 
+/// Rounds an f32 to the nearest IEEE half (ties to even); large values become infinity.
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = ((bits >> 16) & 0x8000u32).to_u16()
+    let abs = bits & 0x7fff_ffffu32
+    if abs >= 0x4780_0000u32 { return sign | 0x7c00u16 }
+    if abs < 0x3880_0000u32 {
+        // Subnormal half: mant * 2^-24.
+        let v = std.f32.from_bits(abs)
+        let scaled = v * 16777216.0f32
+        let m = scaled.to_u32()
+        let mh = if m > 1023u32 { 1023u32 } else { m }
+        return sign | mh.to_u16()
+    }
+    let e = ((abs >> 23) & 0xffu32) - 112u32
+    let mant = abs & 0x7f_ffffu32
+    let round_bias = 0x0fffu32 + ((mant >> 13) & 1u32)
+    let half_mant = (mant + round_bias) >> 13
+    let e2: u32 = if half_mant >= 0x400u32 { e + 1u32 } else { e }
+    let m2: u32 = if half_mant >= 0x400u32 { 0u32 } else { half_mant }
+    if e2 >= 31u32 { return sign | 0x7c00u16 }
+    sign | ((e2 << 10) | m2).to_u16()
+}
+
+/// Encodes a vector as little-endian f16 pairs (DigUp's on-disk segments.vec layout).
+pub fn encode_vec_f16(v: Vec<f32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < v.len() {
+        let h = f32_to_f16_bits(v[i])
+        out.push((h & 0xffu16).to_u8())
+        out.push((h >> 8).to_u8())
+        i += 1
+    }
+    out
+}
+
+/// Decodes little-endian f16 pairs into a buffer of f32 values.
+pub fn decode_vec_f16(blob: [u8], mut out: buf<f32>) {
+    let n = blob.len / 2
+    let i: u64 = 0
+    while i < n {
+        out.set(i, f16_to_f32(le_u16(blob, i * 2)))
+        i += 1
+    }
+}
+
+
 pub fn hex_digit(b: u8) -> u32 {
     if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u32() }
     if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_u32() }
@@ -376,4 +424,25 @@ test "f16_to_f32 basic values" {
 test "bf16_to_f32 basic values" {
     assert bf16_to_f32(0x3f80u16) == 1.0f32
     assert bf16_to_f32(0x4000u16) == 2.0f32
+}
+
+test "f32_to_f16_bits round-trips through f16_to_f32" {
+    for x in [0.0f32, 1.0f32, -2.0f32, 0.5f32, 0.1f32, 123.5f32, -65504.0f32] {
+        let h = f32_to_f16_bits(x)
+        let y = f16_to_f32(h)
+        let diff = if x > y { x - y } else { y - x }
+        assert diff <= (if x < 0.0f32 { -x } else { x }) * 0.002f32 + 0.0001f32
+    }
+    assert f16_to_f32(f32_to_f16_bits(1.0f32)) == 1.0f32
+    assert f16_to_f32(f32_to_f16_bits(-2.0f32)) == -2.0f32
+    assert f32_to_f16_bits(0.0f32) == 0u16
+}
+
+test "encode_vec_f16 packs little-endian pairs and decode_vec_f16 reads them back" {
+    let v: Vec<f32> = [1.0f32, -2.0f32, 0.5f32]
+    let blob = encode_vec_f16(v)
+    assert blob.len() == 6
+    let out: buf<f32> = std.buf.filled(3, 0.0f32)
+    decode_vec_f16(blob.view_of(), mut out)
+    assert out.get(0) == 1.0f32 && out.get(1) == -2.0f32 && out.get(2) == 0.5f32
 }

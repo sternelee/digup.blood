@@ -7,9 +7,15 @@ built for a smaller binary and faster local multimodal search. macOS Apple Silic
 
 Core engine CLI, text-only vertical slice:
 
-- `digup index <folder>... [--db PATH] [--code] [--include-datasets]` — crawl (DigUp's
-  rules, project markers, datasets), extract text (txt/md/typ, html), chunk, write SQLite.
-- `digup search <query...> [--db PATH] [-n N]` — FTS5 keyword search (porter unicode61).
+- `digup index <folder>... [--db PATH] [--code] [--include-datasets] [--model PATH] [--no-embed]` —
+  crawl (DigUp's rules, project markers, datasets), extract text (txt/md/typ, html), chunk,
+  write SQLite. Chunks with prose get an EmbeddingGemma 2 vector stored as f16 in
+  `segments.vec` (`document` prompt with the file stem as title).
+- `digup search <query...> [--db PATH] [-n N] [--model PATH] [--no-embed]` — hybrid search:
+  semantic z-score + keyword coverage, lookup/kind boosts, per DigUp's `Searcher`
+  (zGate 2.0, wordWeight 2.0). Falls back to FTS5 keywords only (`--no-embed` or no model).
+  The model defaults to `$DIGUP_MODELS/embeddinggemma-2-Q8_0.gguf` then
+  `~/Library/Application Support/DigUp/Models/embeddinggemma-2-Q8_0.gguf`.
 - Store schema follows DigUp's `IndexStore` v5 tables (`meta`, `files`, `segments`, `fts`).
   `bsqlite` is Pure Blood SQLite (FTS5 without `UNINDEXED` columns).
 

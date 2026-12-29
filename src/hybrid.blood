@@ -1,0 +1,446 @@
+/// Hybrid search: meaning (EmbeddingGemma 2 vectors, z-scored per query) + words (FTS5
+/// with coverage), ported from DigUpKit/Searcher.swift.
+namespace digup
+
+pub struct RankedHit {
+    pub path: str,
+    pub kind: FileKind,
+    pub score: f64,
+    pub z: Option<f64>,
+    pub cosine: Option<f64>,
+    pub keyword_rank: Option<u64>,
+    pub segment: SegmentKind,
+    pub loc: Option<f64>,
+    pub loc_end: Option<f64>,
+    pub excerpt: Option<str>,
+    pub segment_id: i64,
+}
+
+@derive(Copy)
+priv struct FileCount { pub file: i64, pub share: f64 }
+
+@derive(Copy)
+priv struct FileBest { pub file: i64, pub z: f64, pub cosine: f64, pub seg: i64 }
+
+@derive(Copy)
+priv struct RankCand { pub file: i64, pub score: f64 }
+
+@derive(Copy)
+priv struct FileKindRow { pub id: i64, pub kind: FileKind }
+
+priv struct KeyMatch { pub file: i64, pub seg: i64, pub excerpt: Option<str> }
+
+priv struct VecScoreRow { pub seg: i64, pub file: i64, pub modality: Modality, pub score: f32 }
+
+priv const STOPWORDS: [str; 93] = ["a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "and", "or", "my", "me", "that", "this", "these", "those", "from", "about", "where", "what", "which", "who", "when", "is", "was", "are", "were", "be", "it", "its", "some", "any", "find", "show", "file", "files", "photo", "photos", "picture", "pictures", "image", "images", "screenshot", "screenshots", "video", "videos", "pdf", "pdfs", "document", "documents", "recording", "এবং", "ও", "এই", "সেই", "একটি", "আমার", "থেকে", "জন্য", "সাথে", "মধ্যে", "কোথায়", "কোন", "কী", "কি", "যে", "ছবি", "স্ক্রিনশট", "ভিডিও", "ফাইল", "পিডিএফ", "في", "من", "على", "الى", "عن", "مع", "هذا", "هذه", "ذلك", "التي", "الذي", "اين", "ما", "صورة", "صور", "لقطة", "شاشة", "فيديو", "ملف", "مستند"]
+
+priv fn vec_has_str(xs: [str], x: str) -> bool {
+    for s in xs { if s == x { return true } }
+    false
+}
+
+priv fn vec_has_i64(xs: [i64], x: i64) -> bool {
+    for s in xs { if s == x { return true } }
+    false
+}
+
+pub fn query_terms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let norm = std.text.lower(normalized(text))
+    let word: str = ""
+    let chars: u64 = 0
+    for c: u32 in norm.chars() {
+        if is_letter(c) || is_number(c) {
+            std.text.push_scalar(mut word, c)
+            chars += 1
+        } else if word.len > 0 {
+            if chars >= 2 && !list_has(STOPWORDS, word) && !vec_has_str(out.view_of(), word) {
+                out.push(word.clone())
+            }
+            word = ""
+            chars = 0
+        }
+    }
+    if word.len > 0 {
+        if chars >= 2 && !list_has(STOPWORDS, word) && !vec_has_str(out.view_of(), word) {
+            out.push(word.clone())
+        }
+    }
+    out
+}
+
+pub fn is_lookup(terms: [str]) -> bool {
+    if terms.len() == 0 { return false }
+    for t in terms {
+        let has_num = false
+        let has_letter = false
+        let nchars: u64 = 0
+        for c: u32 in t.chars() {
+            if is_number(c) { has_num = true }
+            if is_letter(c) { has_letter = true }
+            nchars += 1
+        }
+        if !(has_num && (has_letter || nchars >= 4)) { return false }
+    }
+    true
+}
+
+pub fn query_patterns(terms: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in terms {
+        let star = if inflects(t) { "*" } else { "" }
+        out.push("\"${t}\"${star}")
+    }
+    out
+}
+
+fn kind_for_word(w: str) -> Option<FileKind> {
+    match w {
+        "screenshot" => .Some(.Screenshot), "screenshots" => .Some(.Screenshot),
+        "photo" => .Some(.Image), "photos" => .Some(.Image), "picture" => .Some(.Image),
+        "pictures" => .Some(.Image), "image" => .Some(.Image), "images" => .Some(.Image),
+        "pdf" => .Some(.Pdf), "pdfs" => .Some(.Pdf), "paper" => .Some(.Pdf), "papers" => .Some(.Pdf),
+        "document" => .Some(.Doc), "documents" => .Some(.Doc), "note" => .Some(.Doc), "notes" => .Some(.Doc),
+        "video" => .Some(.Video), "videos" => .Some(.Video), "clip" => .Some(.Video), "movie" => .Some(.Video),
+        "audio" => .Some(.Audio), "song" => .Some(.Audio), "podcast" => .Some(.Audio),
+        "voice" => .Some(.Audio), "sound" => .Some(.Audio),
+        _ => .None,
+    }
+}
+
+pub fn kind_hints(query: str) -> Vec<FileKind> {
+    let out: Vec<FileKind> = []
+    for t in query_terms(query).view_of() {
+        if kind_for_word(t) is .Some(k) {
+            let found = true
+            let i: u64 = 0
+            while i < out.len() {
+                if out[i] == k { found = false }
+                i += 1
+            }
+            if found || out.len() == 0 { out.push(k) }
+        }
+    }
+    out
+}
+
+priv fn find_cov(cov: [FileCount], file: i64) -> f64 {
+    for c in cov { if c.file == file { return c.share } }
+    0.0f64
+}
+
+priv fn bump_cov(mut cov: Vec<FileCount>, file: i64, share: f64) {
+    let i: u64 = 0
+    while i < cov.len() {
+        if cov[i].file == file {
+            cov[i].share += share
+            return
+        }
+        i += 1
+    }
+    cov.push(FileCount { file, share })
+}
+
+priv fn find_best(best: [FileBest], file: i64) -> Option<FileBest> {
+    for b in best { if b.file == file { return .Some(b) } }
+    .None
+}
+
+priv fn update_best(mut best: Vec<FileBest>, file: i64, z: f64, cosine: f64, seg: i64) {
+    let i: u64 = 0
+    while i < best.len() {
+        if best[i].file == file {
+            if z > best[i].z { best[i] = FileBest { file, z, cosine, seg } }
+            return
+        }
+        i += 1
+    }
+    best.push(FileBest { file, z, cosine, seg })
+}
+
+priv fn add_candidate(mut cands: Vec<i64>, file: i64) {
+    if !vec_has_i64(cands.view_of(), file) { cands.push(file) }
+}
+
+priv fn find_kind(rows: [FileKindRow], id: i64) -> Option<FileKind> {
+    for r in rows { if r.id == id { return .Some(r.kind) } }
+    .None
+}
+
+priv fn find_keymatch(ms: [KeyMatch], file: i64) -> Option<(u64, i64, Option<str>)> {
+    let i: u64 = 0
+    while i < ms.len() {
+        if ms[i].file == file { return .Some((i + 1, ms[i].seg, ms[i].excerpt.clone())) }
+        i += 1
+    }
+    .None
+}
+
+priv fn val_i64(v: Option<view bsqlite.OwnedVal>) -> i64 {
+    if v is .Some(x) {
+        if x.as_i64() is .Some(n) { return n }
+    }
+    0i64
+}
+
+priv fn val_str(v: Option<view bsqlite.OwnedVal>) -> str {
+    if v is .Some(x) {
+        if x.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn val_opt_str(v: Option<view bsqlite.OwnedVal>) -> Option<str> {
+    if v is .Some(x) {
+        if x.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn val_opt_f64(v: Option<view bsqlite.OwnedVal>) -> Option<f64> {
+    if v is .Some(x) {
+        if x.as_f64() is .Some(f) { return .Some(f) }
+        if x.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    }
+    .None
+}
+
+priv fn mod_index(m: Modality) -> u64 {
+    match m {
+        .None => 0u64,
+        .Text => 1u64,
+        .Image => 2u64,
+        .Audio => 3u64,
+    }
+}
+
+/// Hybrid search: meaning z-score (when a query vector is given and vectors are stored) plus
+/// keyword coverage, per DigUp's Searcher. zGate 2.0, wordWeight 2.0 (code 1.0), lookup
+/// queries halve meaning and double words.
+pub fn hybrid_search(mut db: bsqlite.Database, query: str, limit: u64, query_vec: Option<Vec<f32>>, is_code: bool) -> Vec<RankedHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let terms = query_terms(query)
+    let patterns = query_patterns(terms.view_of())
+    // 1. Keyword matches and per-file coverage.
+    let key_matches: Vec<KeyMatch> = []
+    let cov: Vec<FileCount> = []
+    if patterns.len() > 0 {
+        let share = 1.0f64 / patterns.len().to_f64()
+        for pat in patterns.view_of() {
+            let seen_files: Vec<i64> = []
+            let rs = db.query_params("SELECT s.file, s.id, s.excerpt FROM fts JOIN segments s ON s.id = fts.rowid WHERE fts MATCH ? ORDER BY bm25(fts) LIMIT 1000", [bsqlite.OwnedVal.text(pat.clone())])?
+            let i: u64 = 0
+            while i < rs.len() {
+                if rs.get(i) is .Some(row) {
+                    let file = val_i64(row.vals.get_view(0))
+                    let seg = val_i64(row.vals.get_view(1))
+                    let ex = val_opt_str(row.vals.get_view(2))
+                    if !vec_has_i64(seen_files.view_of(), file) {
+                        seen_files.push(file)
+                        bump_cov(mut cov, file, share)
+                        if key_matches.len() < 100 && find_keymatch(key_matches.view_of(), file) is .None {
+                            key_matches.push(KeyMatch { file, seg, excerpt: ex })
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    // 2. Meaning: cosine of every stored vector, z-scored by modality mean and overall spread.
+    let best: Vec<FileBest> = []
+    if query_vec is .Some(qv) {
+        let rows: Vec<VecScoreRow> = []
+        let qs: [f32] = qv.view_of()
+        let rs = db.query("SELECT s.id, s.file, s.modality, s.vec FROM segments s WHERE s.vec IS NOT NULL ORDER BY s.id")?
+        let decoded: buf<f32> = std.buf.filled(768, 0.0f32)
+        let i: u64 = 0
+        while i < rs.len() {
+            if rs.get(i) is .Some(row) {
+                if row.vals.get_view(3) is .Some(v) {
+                    if v.as_blob() is .Some(blob) {
+                        if blob.len() >= 1536 {
+                            let seg = val_i64(row.vals.get_view(0))
+                            let file = val_i64(row.vals.get_view(1))
+                            let modality = Modality.from_str(val_str(row.vals.get_view(2)))
+                            decode_vec_f16(blob, mut decoded)
+                            let ds: [f32] = decoded.slice(0, 768)
+                            let cos = dot_f32(qs, 0, ds, 0, 768)
+                            rows.push(VecScoreRow { seg, file, modality, score: cos })
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if rows.len() > 0 {
+            let sums: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+            let cnts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+            let total_sum: f64 = 0.0f64
+            for r in rows.view_of() {
+                let idx = mod_index(r.modality)
+                let s = r.score.to_f64()
+                sums[idx] = sums[idx] + s
+                cnts[idx] = cnts[idx] + 1
+                total_sum += s
+            }
+            let total = rows.len().to_f64()
+            let all_mean = total_sum / total
+            let centered: Vec<f64> = []
+            for r in rows.view_of() {
+                let idx = mod_index(r.modality)
+                let m = if cnts[idx] >= 20 { sums[idx] / cnts[idx].to_f64() } else { all_mean }
+                centered.push(r.score.to_f64() - m)
+            }
+            let cs: f64 = 0.0f64
+            for c in centered.view_of() { cs += c }
+            let cmean = cs / total
+            let sq: f64 = 0.0f64
+            for c in centered.view_of() {
+                let d = c - cmean
+                sq += d * d
+            }
+            let mut_dev = std.f64.pow(sq / total, 0.5)
+            let dev = if mut_dev < 0.02f64 { 0.02f64 } else { mut_dev }
+            let ri: u64 = 0
+            while ri < rows.len() {
+                let r = rows[ri]
+                let z = (centered[ri] - cmean) / dev
+                update_best(mut best, r.file, z, r.score.to_f64(), r.seg)
+                ri += 1
+            }
+        }
+    }
+    // 3. RankCands and scores.
+    let cand_files: Vec<i64> = []
+    for b in best.view_of() { if b.z >= 2.0f64 { add_candidate(mut cand_files, b.file) } }
+    for c in cov.view_of() { if c.share >= 0.5f64 { add_candidate(mut cand_files, c.file) } }
+    let filekinds: Vec<FileKindRow> = []
+    let frs = db.query("SELECT id, kind FROM files")?
+    let fi: u64 = 0
+    while fi < frs.len() {
+        if frs.get(fi) is .Some(row) {
+            let id = val_i64(row.vals.get_view(0))
+            let kind = FileKind.from_str(val_str(row.vals.get_view(1)))
+            if kind is .Some(k) { filekinds.push(FileKindRow { id, kind: k }) }
+        }
+        fi += 1
+    }
+    let hints = kind_hints(query)
+    let lookup = is_lookup(terms.view_of())
+    let base_ww = if is_code { 1.0f64 } else { 2.0f64 }
+    let meaning_w = if lookup { 0.5f64 } else { 1.0f64 }
+    let words_w = if lookup { base_ww * 2.0f64 } else { base_ww }
+    let cands: Vec<RankCand> = []
+    for file in cand_files.view_of() {
+        let bz: f64 = match find_best(best.view_of(), file) { .Some(b) => b.z, .None => 0.0f64 }
+        let share = find_cov(cov.view_of(), file)
+        let cov_pow = if share > 0.0f64 { std.f64.pow(share, 1.5) } else { 0.0f64 }
+        let mut_score = meaning_w * (if bz > 0.0f64 { bz } else { 0.0f64 }) + words_w * cov_pow
+        if find_kind(filekinds.view_of(), file) is .Some(k) {
+            let hinted = false
+            for h in hints.view_of() { if h == k { hinted = true } }
+            if hinted { mut_score += 1.0f64 }
+        }
+        cands.push(RankCand { file, score: mut_score })
+    }
+    // 4. Sort by score desc, file id asc, take the top `limit`.
+    let lim = if limit == 0 { 20u64 } else { limit }
+    let used: buf<bool> = std.buf.filled(cands.len(), false)
+    let picked: Vec<RankCand> = []
+    while picked.len() < lim && picked.len() < cands.len() {
+        let bi: i64 = -1
+        let ci: u64 = 0
+        while ci < cands.len() {
+            if !used.get(ci) {
+                if bi < 0 {
+                    bi = ci.to_i64()
+                } else {
+                    let cur = cands[ci]
+                    let bb = cands[bi.to_u64()]
+                    if cur.score > bb.score || (cur.score == bb.score && cur.file < bb.file) { bi = ci.to_i64() }
+                }
+            }
+            ci += 1
+        }
+        if bi < 0 { break }
+        let chosen = bi.to_u64()
+        used.set(chosen, true)
+        picked.push(cands[chosen])
+    }
+    // 5. Build hits.
+    let hits: Vec<RankedHit> = []
+    for cand in picked.view_of() {
+        let file = cand.file
+        let semantic = find_best(best.view_of(), file)
+        let keyword = find_keymatch(key_matches.view_of(), file)
+        let use_meaning = match semantic {
+            .Some(s) => match keyword { .Some(_) => s.z >= 2.0f64, .None => true },
+            .None => false,
+        }
+        let seg_id: i64 = if use_meaning {
+            match semantic { .Some(s) => s.seg, .None => 0i64 }
+        } else {
+            match keyword { .Some(k) => k.1, .None => 0i64 }
+        }
+        if seg_id == 0 { continue }
+        let path = val_str(db.query_params("SELECT path FROM files WHERE id = ?", [bsqlite.OwnedVal.Int(file)])?.cell(0, 0))
+        let kind = match find_kind(filekinds.view_of(), file) { .Some(k) => k, .None => FileKind.Doc }
+        let srs = db.query_params("SELECT kind, loc, loc_end, excerpt FROM segments WHERE id = ?", [bsqlite.OwnedVal.Int(seg_id)])?
+        let seg_kind = match SegmentKind.from_str(val_str(srs.cell(0, 0))) { .Some(k) => k, .None => SegmentKind.Chunk }
+        let loc = val_opt_f64(srs.cell(0, 1))
+        let loc_end = val_opt_f64(srs.cell(0, 2))
+        let mut_excerpt = val_opt_str(srs.cell(0, 3))
+        if mut_excerpt is .None {
+            if keyword is .Some(k) {
+                if k.1 == seg_id { mut_excerpt = k.2.clone() }
+            }
+        }
+        let z: Option<f64> = match semantic { .Some(s) => .Some(s.z), .None => .None }
+        let cosine: Option<f64> = match semantic { .Some(s) => .Some(s.cosine), .None => .None }
+        let krank: Option<u64> = match keyword { .Some(k) => .Some(k.0), .None => .None }
+        hits.push(RankedHit {
+            path, kind, score: cand.score, z, cosine, keyword_rank: krank,
+            segment: seg_kind, loc, loc_end, excerpt: mut_excerpt, segment_id: seg_id,
+        })
+    }
+    hits
+}
+
+priv fn basis_vec(idx: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let i: u64 = 0
+    while i < 768 {
+        v.push(if i == idx { 1.0f32 } else { 0.0f32 })
+        i += 1
+    }
+    v
+}
+
+test "hybrid search ranks by z-score and keyword coverage" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        let names: Vec<str> = ["a", "b", "c", "d", "e", "f"]
+        let words: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+        let i: u64 = 0
+        while i < 6 {
+            let path = "/docs/${names[i]}.md"
+            let c = Candidate { path: path.clone(), kind: .Doc, size: 10u64, mtime: 0.0f64, inode: i, device: 1u64 }
+            let fid = upsert_file(mut db, c, "done", .None)?
+            let blob = encode_vec_f16(basis_vec(i))
+            let _ = insert_segment(mut db, fid, .Chunk, .Text, .None, .None, .Some(words[i].clone()), names[i].clone(), words[i].clone(), blob.view_of())?
+            i += 1
+        }
+        let hits = hybrid_search(mut db, "alpha", 10, .Some(basis_vec(0)), false)?
+        assert hits.len() >= 1
+        assert hits[0].path == "/docs/a.md"
+        assert hits[0].z is .Some(z) && z >= 2.0f64
+        assert hits[0].keyword_rank == .Some(1u64)
+        let meaning_only = hybrid_search(mut db, "no-such-word-here", 10, .Some(basis_vec(0)), false)?
+        assert meaning_only.len() == 1 && meaning_only[0].path == "/docs/a.md"
+        assert meaning_only[0].keyword_rank is .None
+        let kw_only = hybrid_search(mut db, "beta", 10, .None, false)?
+        assert kw_only.len() == 1 && kw_only[0].path == "/docs/b.md"
+    }
+}

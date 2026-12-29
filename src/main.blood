@@ -1,11 +1,12 @@
-/// digup CLI: index folders and search the local index. Ported from DigUp's digup CLI,
-/// starting with text documents and code (embeddings and media extractors follow).
+/// digup CLI: index folders and search the local index. Embeddings run in-process with the
+/// EmbeddingGemma 2 text model when its GGUF is found; otherwise indexing and search fall
+/// back to keywords only.
 namespace digup
 
 pub const VERSION: str = "0.1.0"
 
 priv fn usage() -> str {
-    "digup ${VERSION} (blood) — describe it, dig it up.\n\nusage:\n  digup index <folder>... [--db PATH] [--code] [--include-datasets]\n  digup search <query...> [--db PATH] [-n N]\n  digup --version | --help\n"
+    "digup ${VERSION} (blood) — describe it, dig it up.\n\nusage:\n  digup index <folder>... [--db PATH] [--code] [--include-datasets] [--model PATH] [--no-embed]\n  digup search <query...> [--db PATH] [-n N] [--model PATH] [--no-embed]\n  digup --version | --help\n"
 }
 
 priv fn default_db_path() -> str needs { std.sys.Env } {
@@ -13,7 +14,27 @@ priv fn default_db_path() -> str needs { std.sys.Env } {
     "${home}/.digup/index.sqlite"
 }
 
-priv fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn default_model_path() -> str needs { std.sys.Env } {
+    let chosen = std.sys.Env.var("DIGUP_MODELS")
+    if chosen is .Some(dir) {
+        if dir.len > 0 { return "${dir}/embeddinggemma-2-Q8_0.gguf" }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/Library/Application Support/DigUp/Models/embeddinggemma-2-Q8_0.gguf"
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len == 0 { return false }
+    let ok: bool = try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+priv fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, std.Malformed } {
     let cmd = if a.len() > 0 { a[0].clone() } else { "" }
     if cmd == "--version" || cmd == "-V" {
         std.sys.Stdio.write_out("digup ${VERSION} (blood)\n")?
@@ -32,6 +53,7 @@ priv fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
         return 2
     }
     let db_path = default_db_path()
+    let model_path = default_model_path()
     let code = false
     let include_datasets = false
     let limit: u64 = 20
@@ -42,6 +64,16 @@ priv fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
         if arg == "--db" && i + 1 < a.len() {
             db_path = a[i + 1].clone()
             i += 2
+            continue
+        }
+        if arg == "--model" && i + 1 < a.len() {
+            model_path = a[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--no-embed" {
+            model_path = ""
+            i += 1
             continue
         }
         if arg == "--code" {
@@ -62,15 +94,19 @@ priv fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.F
         pos.push(arg.clone())
         i += 1
     }
+    if model_path.len > 0 && !file_exists(model_path) {
+        std.sys.Stdio.eprintln("digup: embedding model not found at ${model_path}; using keywords only")
+        model_path = ""
+    }
     if cmd == "index" {
-        let rc = run_index(pos, db_path, code, include_datasets)?
+        let rc = run_index(pos, db_path, code, include_datasets, model_path)?
         return rc
     }
-    let rc = run_search(pos, db_path, limit)?
+    let rc = run_search(pos, db_path, limit, model_path)?
     rc
 }
 
-priv fn run_index(pos: Vec<str>, db_path: str, code: bool, include_datasets: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn run_index(pos: Vec<str>, db_path: str, code: bool, include_datasets: bool, model_path: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, std.Malformed } {
     if pos.len() == 0 {
         std.sys.Stdio.write_out("digup index: name at least one folder\n${usage()}")?
         return 2
@@ -80,21 +116,30 @@ priv fn run_index(pos: Vec<str>, db_path: str, code: bool, include_datasets: boo
     options.include_datasets = include_datasets
     let home = std.sys.Env.var("HOME") ?? ""
     let db = open_index(db_path)?
-    match try index_roots(mut db, pos.view_of(), options, home) {
-        .Ok(st) => {
-            bsqlite.Database.close(move db)
-            let out: str = "indexed ${st.indexed} files (${st.chunks} chunks), skipped ${st.skipped}, pending ${st.pending}, scanned ${st.scanned}\ndb: ${db_path}\n"
-            std.sys.Stdio.write_out(out)?
-            0
-        },
-        .Err(e) => {
-            bsqlite.Database.close(move db)
-            fail e
-        },
+    defer bsqlite.Database.close(move db)
+    let st = index_roots(mut db, pos.view_of(), options, home, model_path)?
+    let out: str = "indexed ${st.indexed} files (${st.chunks} chunks, ${st.embedded} embedded), skipped ${st.skipped}, pending ${st.pending}, scanned ${st.scanned}\ndb: ${db_path}\n"
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn print_ranked(mut out: str, hits: Vec<RankedHit>) {
+    if hits.len() == 0 { out.push("no matches\n"); return }
+    let rank: u64 = 1
+    for h in hits {
+        out.push("${rank}. ${h.path}  (${h.kind.as_str()}/${h.segment.as_str()})  score ${h.score}\n")
+        let meta: str = "   "
+        if h.z is .Some(z) { meta.push(" z=${z}") }
+        if h.cosine is .Some(c) { meta.push(" cos=${c}") }
+        if h.keyword_rank is .Some(k) { meta.push(" words=#${k}") }
+        meta.push("\n")
+        out.push(meta)
+        if h.excerpt is .Some(ex) { out.push("   ${ex}\n") }
+        rank += 1
     }
 }
 
-priv fn run_search(pos: Vec<str>, db_path: str, limit: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn run_search(pos: Vec<str>, db_path: str, limit: u64, model_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, std.Malformed } {
     if pos.len() == 0 {
         std.sys.Stdio.write_out("digup search: give some words\n${usage()}")?
         return 2
@@ -105,28 +150,28 @@ priv fn run_search(pos: Vec<str>, db_path: str, limit: u64) -> u8 needs { std.sy
         query.push(w)
     }
     let db = open_index(db_path)?
-    match try keyword_search(mut db, query, limit) {
-        .Ok(hits) => {
-            bsqlite.Database.close(move db)
-            let out: str = ""
-            if hits.len() == 0 {
-                out.push("no matches for: ${query}\n")
-            } else {
-                let rank: u64 = 1
-                for h in hits {
-                    out.push("${rank}. ${h.path}  (${h.kind.as_str()}/${h.segment.as_str()})\n")
-                    if h.excerpt is .Some(ex) { out.push("   ${ex}\n") }
-                    rank += 1
-                }
+    defer bsqlite.Database.close(move db)
+    let out: str = ""
+    if model_path.len > 0 {
+        let g = load_gguf(model_path)?
+        let qv = embed_text(g, query_prompt(query))
+        let hits = hybrid_search(mut db, query, limit, .Some(qv), false)?
+        print_ranked(mut out, hits)
+    } else {
+        let hits = keyword_search(mut db, query, limit)?
+        if hits.len() == 0 {
+            out.push("no matches for: ${query}\n")
+        } else {
+            let rank: u64 = 1
+            for h in hits {
+                out.push("${rank}. ${h.path}  (${h.kind.as_str()}/${h.segment.as_str()})\n")
+                if h.excerpt is .Some(ex) { out.push("   ${ex}\n") }
+                rank += 1
             }
-            std.sys.Stdio.write_out(out)?
-            0
-        },
-        .Err(e) => {
-            bsqlite.Database.close(move db)
-            fail e
-        },
+        }
     }
+    std.sys.Stdio.write_out(out)?
+    0
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {

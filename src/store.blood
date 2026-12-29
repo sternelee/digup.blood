@@ -83,13 +83,14 @@ pub fn clear_segments(mut db: bsqlite.Database, file_id: i64) needs { std.sys.Fs
 }
 
 /// Writes one segment and its FTS row (rowid shared with the segment id). Returns the segment id.
-pub fn insert_segment(mut db: bsqlite.Database, file_id: i64, kind: SegmentKind, modality: Modality, loc: Option<f64>, loc_end: Option<f64>, excerpt: Option<str>, name_words: str, body: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn insert_segment(mut db: bsqlite.Database, file_id: i64, kind: SegmentKind, modality: Modality, loc: Option<f64>, loc_end: Option<f64>, excerpt: Option<str>, name_words: str, body: str, vec_blob: [u8]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let loc_val: bsqlite.OwnedVal = match loc { .Some(x) => bsqlite.OwnedVal.Real(x), .None => bsqlite.OwnedVal.Null }
     let end_val: bsqlite.OwnedVal = match loc_end { .Some(x) => bsqlite.OwnedVal.Real(x), .None => bsqlite.OwnedVal.Null }
     let ex_val: bsqlite.OwnedVal = match excerpt { .Some(x) => bsqlite.OwnedVal.text(x), .None => bsqlite.OwnedVal.Null }
-    let _ = db.exec_params("INSERT INTO segments(file, kind, modality, loc, loc_end, excerpt, vec) VALUES(?, ?, ?, ?, ?, ?, NULL)", [
+    let vec_val: bsqlite.OwnedVal = if vec_blob.len == 0 { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.blob(vec_blob) }
+    let _ = db.exec_params("INSERT INTO segments(file, kind, modality, loc, loc_end, excerpt, vec) VALUES(?, ?, ?, ?, ?, ?, ?)", [
         bsqlite.OwnedVal.Int(file_id), bsqlite.OwnedVal.text(kind.as_str()), bsqlite.OwnedVal.text(modality.as_str()),
-        loc_val, end_val, ex_val,
+        loc_val, end_val, ex_val, vec_val,
     ])?
     let id = bsqlite.Database.last_insert_rowid(db)
     let _ = db.exec_params("INSERT INTO fts(rowid, name, body) VALUES(?, ?, ?)", [
@@ -177,7 +178,7 @@ test "store creates schema, writes a file and segments, and finds them by keywor
         init_schema(mut db)?
         let c = Candidate { path: "/docs/notes.md", kind: .Doc, size: 12, mtime: 10.0, inode: 1, device: 1 }
         let fid = upsert_file(mut db, c, "done", .None)?
-        let _ = insert_segment(mut db, fid, .Chunk, .None, .None, .None, .Some("the zebra crossed the river"), "notes.md", "the zebra crossed the river")?
+        let _ = insert_segment(mut db, fid, .Chunk, .None, .None, .None, .Some("the zebra crossed the river"), "notes.md", "the zebra crossed the river", [])?
         let hits = keyword_search(mut db, "zebra", 10)?
         assert hits.len() == 1
         assert hits[0].path == "/docs/notes.md"

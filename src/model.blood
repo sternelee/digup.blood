@@ -83,6 +83,15 @@ pub fn SegmentKind.from_str(s: str) -> Option<SegmentKind> {
 @derive(Copy, Eq)
 pub enum Modality { None, Text, Image, Audio }
 
+pub fn Modality.from_str(s: str) -> Modality {
+    match s {
+        "text" => .Text,
+        "image" => .Image,
+        "audio" => .Audio,
+        _ => .None,
+    }
+}
+
 pub fn Modality.as_str(m: Modality) -> str {
     match m {
         .None => "none",
