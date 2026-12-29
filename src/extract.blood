@@ -16,6 +16,16 @@ pub fn extract_text(path: str, code: bool) -> Result<str, str> needs { std.sys.F
         let raw = read_plain(path)?
         return .Ok(strip_html(raw))
     }
+    if ext == "rtf" {
+        match read_plain(path) {
+            .Ok(raw) => return .Ok(rtf_text(raw)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if ext == "docx" || ext == "odt" || ext == "xlsx" || ext == "ods" || ext == "pptx" || ext == "odp" {
+        let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("unreadable") }
+        return office_text(bytes, ext)
+    }
     .Err("extractor not yet ported")
 }
 

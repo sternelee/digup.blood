@@ -8,9 +8,10 @@ built for a smaller binary and faster local multimodal search. macOS Apple Silic
 Core engine CLI with text embeddings and hybrid search:
 
 - `digup index <folder>... [--db PATH] [--code] [--include-datasets] [--model PATH] [--no-embed]` —
-  crawl (DigUp's rules, project markers, datasets), extract text (txt/md/typ, html), chunk,
-  write SQLite. Chunks with prose get an EmbeddingGemma 2 vector stored as f16 in
-  `segments.vec` (`document` prompt with the file stem as title).
+  crawl (DigUp's rules, project markers, datasets), extract text (txt/md/typ, html, rtf,
+  docx/odt, xlsx/ods, pptx/odp), chunk, write SQLite. Chunks with prose get an
+  EmbeddingGemma 2 vector stored as f16 in `segments.vec` (`document` prompt with the file
+  stem as title).
 - `digup search <query...> [--db PATH] [-n N] [--model PATH] [--no-embed]` — hybrid search:
   semantic z-score (zGate 2.0) + keyword coverage, lookup/kind boosts, per DigUp's `Searcher`
   (wordWeight 2.0, code 1.0). Falls back to FTS5 keywords only (`--no-embed` or no model).
@@ -48,10 +49,16 @@ on `std.tasks.PoolTasks` threads.
   (includes loading the 310 MB GGUF and building the f32 weight cache each run).
 - Next step: keep the model/cache resident (search helper process) and Metal GPU kernels.
 
+Document extractors (ported): `src/office.blood` reads Office Open XML / OpenDocument
+archives with a minimal built-in ZIP reader (stored + raw deflate) and an XML event scanner:
+docx/odt paragraphs, xlsx/ods sheets (name + rows, shared strings), pptx/odp slides with
+notes; RTF strips control words with Windows-1252 escapes. Encrypted OLE documents fail as
+password-protected.
+
 Not yet ported:
 1. Vision and audio encoders (`mmproj-embeddinggemma-2-Q8_0.gguf`) and the multimodal input pipeline.
 2. Code-search specifics (definition-line `focus`, `codePlace`).
-3. Remaining extractors: PDF (text + page render), Office (zip/xml), RTF, images (HEIC), audio/video.
+3. PDF (text + page render), images (HEIC), audio/video extractors.
 4. Native UI via `pkg/ui`.
 
 ## Build and test
@@ -84,7 +91,8 @@ src/
   chunk.blood          clean_text, chunks(1800/200), excerpt
   crawler.blood        folder walk, project roots, dataset detection
   store.blood          SQLite schema, files/segments/vectors/FTS5
-  extract.blood        text + HTML extraction
+  extract.blood        text + HTML extraction, dispatch to office/rtf
+  office.blood         ZIP reader, XML scanner, docx/odt/xlsx/ods/pptx/odp + RTF text
   indexer.blood        crawl -> extract -> chunk -> embed -> store
   hybrid.blood         hybrid ranking (z-score + coverage + boosts)
   embed_gguf.blood     GGUF v3 reader, f16/bf16, vector f16 encode/decode

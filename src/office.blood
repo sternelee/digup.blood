@@ -1,0 +1,1015 @@
+/// Office document and RTF extraction, ported from DigUpKit/OfficeText.swift and the
+/// portable RTF reader (Docs+Portable.swift). A minimal ZIP reader (stored + raw deflate)
+/// and a small XML event scanner over the parts inside.
+namespace digup
+
+pub const ZIP_MAX_ENTRY: u64 = 67_108_864u64
+pub const OFFICE_MAX_CHARS: u64 = 10_000_000u64
+
+priv fn starts_with_bytes(data: [u8], at: u64, s: str) -> bool {
+    if at + s.len > data.len { return false }
+    let i: u64 = 0
+    while i < s.len {
+        if data[at + i] != s.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn zip_entry_at(data: [u8], local: u64, method: u16, csize: u64, usize: u64) -> Option<Vec<u8>> {
+    let n = data.len
+    if local + 30u64 > n { return .None }
+    if le_u32(data, local) != 0x04034b50u32 { return .None }
+    if usize > ZIP_MAX_ENTRY { return .None }
+    let nl = le_u16(data, local + 26).to_u64()
+    let el = le_u16(data, local + 28).to_u64()
+    let start = local + 30u64 + nl + el
+    if start > n || start + csize > n { return .None }
+    let comp: Vec<u8> = data[start..(start + csize)].to_vec()
+    if method == 0u16 { return .Some(comp) }
+    if method == 8u16 {
+        let decoded: Vec<u8> = try { std.compress.deflate.inflate_raw(comp.view_of(), ZIP_MAX_ENTRY)? } catch { _ => return .None }
+        return .Some(decoded)
+    }
+    .None
+}
+
+/// Reads one entry from a ZIP archive given as bytes. Stored and raw-deflate entries only.
+pub fn zip_entry(data: [u8], name: str) -> Option<Vec<u8>> {
+    let n = data.len
+    if n < 22u64 { return .None }
+    let min_pos = if n > 65557u64 { n - 65557u64 } else { 0u64 }
+    let mut_eocd: i64 = -1i64
+    let i = n - 22u64 + 1u64
+    while i > min_pos {
+        i -= 1
+        if le_u32(data, i) == 0x06054b50u32 {
+            let clen = le_u16(data, i + 20).to_u64()
+            if i + 22u64 + clen == n {
+                mut_eocd = i.to_i64()
+                break
+            }
+        }
+    }
+    if mut_eocd < 0i64 { return .None }
+    let eocd = mut_eocd.to_u64()
+    let count = le_u16(data, eocd + 10).to_u64()
+    let mut_pos = le_u32(data, eocd + 16).to_u64()
+    let mut_ei: u64 = 0
+    while mut_ei < count {
+        if mut_pos + 46u64 > n { return .None }
+        if le_u32(data, mut_pos) != 0x02014b50u32 { return .None }
+        let method = le_u16(data, mut_pos + 10)
+        let csize = le_u32(data, mut_pos + 20).to_u64()
+        let usize = le_u32(data, mut_pos + 24).to_u64()
+        let name_len = le_u16(data, mut_pos + 28).to_u64()
+        let extra_len = le_u16(data, mut_pos + 30).to_u64()
+        let comment_len = le_u16(data, mut_pos + 32).to_u64()
+        let local = le_u32(data, mut_pos + 42).to_u64()
+        if mut_pos + 46u64 + name_len > n { return .None }
+        let ename: str = std.text.from_utf8_slice(data[(mut_pos + 46u64)..(mut_pos + 46u64 + name_len)]) ?? ""
+        if ename == name { return zip_entry_at(data, local, method, csize, usize) }
+        mut_pos += 46u64 + name_len + extra_len + comment_len
+        mut_ei += 1
+    }
+    .None
+}
+
+/// A tiny XML event: start tag with its attribute text, end tag, or text (entities decoded).
+pub enum XmlEvent {
+    Open { name: str, attrs: str, empty: bool },
+    Close { name: str },
+    Text { text: str },
+}
+
+priv fn parse_hex_u32(s: str) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0
+    while i < s.len {
+        let b = s.byte(i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+            else { return 0u32 }
+        v = (v << 4) | d
+        i += 1
+    }
+    v
+}
+
+priv fn parse_dec_u32(s: str) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0
+    while i < s.len {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return 0u32 }
+        v = v * 10u32 + (b - 48u8).to_u32()
+        i += 1
+    }
+    v
+}
+
+/// Decodes named and numeric XML entities.
+pub fn decode_xml_entities(text: str) -> str {
+    let s = decode_entities(text)
+    if !s.contains("&#") { return s }
+    let out: str = ""
+    let i: u64 = 0
+    let n = s.len
+    while i < n {
+        if i + 2u64 < n && s.byte(i) == 38u8 && s.byte(i + 1) == 35u8 {
+            let j = i + 2u64
+            while j < n && s.byte(j) != 59u8 && j - i < 14u64 { j += 1 }
+            if j < n && s.byte(j) == 59u8 {
+                let body = s[(i + 2u64)..j].clone()
+                let val: u32 = if body.len > 0 && (body.byte(0) == 120u8 || body.byte(0) == 88u8) {
+                    parse_hex_u32(body[1..body.len].clone())
+                } else {
+                    parse_dec_u32(body)
+                }
+                if val > 0u32 {
+                    std.text.push_scalar(mut out, val)
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        std.text.push_scalar(mut out, c)
+        i += d.len
+    }
+    out
+}
+
+/// Splits XML bytes into open/close/text events (comments, declarations and DOCTYPE skipped).
+pub fn xml_events(xml: [u8]) -> Vec<XmlEvent> {
+    let out: Vec<XmlEvent> = []
+    let n = xml.len
+    let mut_pos: u64 = 0
+    while mut_pos < n {
+        if xml[mut_pos] != 60u8 {
+            let start = mut_pos
+            while mut_pos < n && xml[mut_pos] != 60u8 { mut_pos += 1 }
+            let raw = std.text.from_utf8_slice(xml[start..mut_pos]) ?? ""
+            let text = decode_xml_entities(raw)
+            if text.len > 0 { out.push(XmlEvent.Text { text }) }
+            continue
+        }
+        if mut_pos + 4u64 <= n && starts_with_bytes(xml, mut_pos, "<!--") {
+            mut_pos += 4u64
+            while mut_pos + 3u64 <= n && !starts_with_bytes(xml, mut_pos, "-->") { mut_pos += 1 }
+            mut_pos = if mut_pos + 3u64 <= n { mut_pos + 3u64 } else { n }
+            continue
+        }
+        if mut_pos + 9u64 <= n && starts_with_bytes(xml, mut_pos, "<![CDATA[") {
+            mut_pos += 9u64
+            let start = mut_pos
+            while mut_pos + 3u64 <= n && !starts_with_bytes(xml, mut_pos, "]]>") { mut_pos += 1 }
+            let text = std.text.from_utf8_slice(xml[start..mut_pos]) ?? ""
+            if text.len > 0 { out.push(XmlEvent.Text { text }) }
+            mut_pos = if mut_pos + 3u64 <= n { mut_pos + 3u64 } else { n }
+            continue
+        }
+        let mut_end = mut_pos + 1u64
+        let mut_quote: u8 = 0u8
+        while mut_end < n {
+            let b = xml[mut_end]
+            if mut_quote != 0u8 {
+                if b == mut_quote { mut_quote = 0u8 }
+            } else if b == 34u8 || b == 39u8 {
+                mut_quote = b
+            } else if b == 62u8 {
+                break
+            }
+            mut_end += 1
+        }
+        if mut_end >= n { break }
+        let tag_start = mut_pos + 1u64
+        let tag_end = mut_end
+        mut_pos = mut_end + 1u64
+        if tag_end <= tag_start { continue }
+        let first = xml[tag_start]
+        if first == 63u8 || first == 33u8 { continue }
+        let closing = first == 47u8
+        let mut_ne = if closing { tag_start + 1u64 } else { tag_start }
+        let name_start = mut_ne
+        while mut_ne < tag_end && xml[mut_ne] != 32u8 && xml[mut_ne] != 9u8 && xml[mut_ne] != 10u8 && xml[mut_ne] != 13u8 && xml[mut_ne] != 47u8 {
+            mut_ne += 1
+        }
+        let name = std.text.from_utf8_slice(xml[name_start..mut_ne]) ?? ""
+        if closing { out.push(XmlEvent.Close { name }) ; continue }
+        let empty = xml[tag_end - 1u64] == 47u8
+        let attrs_end = if empty { tag_end - 1u64 } else { tag_end }
+        let attrs = if mut_ne < attrs_end {
+            std.text.from_utf8_slice(xml[mut_ne..attrs_end]) ?? ""
+        } else { "" }
+        out.push(XmlEvent.Open { name, attrs, empty })
+    }
+    out
+}
+
+/// A tag's local name without its namespace prefix.
+pub fn xml_local(name: str) -> str {
+    let n = name.len
+    let i = n
+    while i > 0 {
+        if name.byte(i - 1) == 58u8 { return name[i..n].clone() }
+        i -= 1
+    }
+    name.clone()
+}
+
+/// Attribute lookup: an exact name, or ":id" for any prefix's id (not a bare "id").
+pub fn xml_attr(attrs: str, wanted: str) -> Option<str> {
+    let any_prefix = wanted.starts_with(":")
+    let wname = if any_prefix { wanted[1..wanted.len()].clone() } else { wanted.clone() }
+    let n = attrs.len
+    let mut_i: u64 = 0
+    while mut_i < n {
+        while mut_i < n && (attrs.byte(mut_i) == 32u8 || attrs.byte(mut_i) == 9u8 || attrs.byte(mut_i) == 10u8 || attrs.byte(mut_i) == 13u8) { mut_i += 1 }
+        if mut_i >= n { break }
+        let ns = mut_i
+        while mut_i < n && attrs.byte(mut_i) != 61u8 && attrs.byte(mut_i) != 32u8 && attrs.byte(mut_i) != 9u8 && attrs.byte(mut_i) != 10u8 { mut_i += 1 }
+        let name = attrs[ns..mut_i].clone()
+        while mut_i < n && attrs.byte(mut_i) != 61u8 { mut_i += 1 }
+        if mut_i >= n { break }
+        mut_i += 1u64
+        while mut_i < n && (attrs.byte(mut_i) == 32u8 || attrs.byte(mut_i) == 9u8) { mut_i += 1 }
+        if mut_i >= n { break }
+        let q = attrs.byte(mut_i)
+        if q != 34u8 && q != 39u8 { break }
+        mut_i += 1u64
+        let vs = mut_i
+        while mut_i < n && attrs.byte(mut_i) != q { mut_i += 1 }
+        let val = attrs[vs..mut_i].clone()
+        if mut_i < n { mut_i += 1u64 }
+        if any_prefix {
+            if name.contains(":") && xml_local(name) == wname { return .Some(decode_xml_entities(val)) }
+        } else if name == wanted {
+            return .Some(decode_xml_entities(val))
+        }
+    }
+    .None
+}
+
+priv fn add_line(mut out: str, line: str) {
+    if out.len >= OFFICE_MAX_CHARS { return }
+    out.push(line)
+    out.push("\n")
+}
+
+priv fn add_paragraph(mut out: str) {
+    if out.len >= OFFICE_MAX_CHARS { return }
+    if out.len > 0 && !out.ends_with("\n\n") { out.push("\n") }
+}
+
+priv fn join_tabs(items: [str]) -> str {
+    let out: str = ""
+    for s in items {
+        if out.len > 0 { out.push("\t") }
+        out.push(s)
+    }
+    out
+}
+
+struct Rel { pub id: str, pub ty: str, pub target: str }
+
+priv fn normalize_zip_path(p: str) -> str {
+    let stack: Vec<str> = []
+    for part in p.split("/") {
+        if part.len == 0 || part == "." { continue }
+        if part == ".." {
+            if stack.len() > 0 { stack[stack.len() - 1] = "" }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    let out: str = ""
+    for s in stack.view_of() {
+        if s.len == 0 { continue }
+        if out.len > 0 { out.push("/") }
+        out.push(s)
+    }
+    out
+}
+
+priv fn resolve_target(base_dir: str, target: str) -> str {
+    if target.len == 0 { return "" }
+    if target.byte(0) == 47u8 { return normalize_zip_path(target[1..target.len()].clone()) }
+    if base_dir.len == 0 { return normalize_zip_path(target) }
+    normalize_zip_path("${base_dir}/${target}")
+}
+
+priv fn relationships(z: [u8], rels_path: str, base_dir: str) -> Vec<Rel> {
+    let out: Vec<Rel> = []
+    if zip_entry(z, rels_path) is .Some(bytes) {
+        let evs = xml_events(bytes.view_of())
+        for ev in evs.view_of() {
+            match ev {
+                .Open { name, attrs, .. } => {
+                    if xml_local(name) == "Relationship" {
+                        let id = xml_attr(attrs, "Id") ?? ""
+                        let ty = xml_attr(attrs, "Type") ?? ""
+                        let target = resolve_target(base_dir, xml_attr(attrs, "Target") ?? "")
+                        out.push(Rel { id, ty, target })
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    out
+}
+
+priv fn find_rel(rels: [Rel], id: str) -> Option<Rel> {
+    for r in rels { if r.id == id { return .Some(Rel { id: r.id.clone(), ty: r.ty.clone(), target: r.target.clone() }) } }
+    .None
+}
+
+priv fn shared_strings(events: [XmlEvent]) -> Vec<str> {
+    let strings: Vec<str> = []
+    let current: str = ""
+    let in_text = false
+    let phonetic: u64 = 0
+    for ev in events {
+        match ev {
+            .Open { name, empty, .. } => {
+                let loc = xml_local(name)
+                if loc == "si" {
+                    current = ""
+                    if empty { strings.push("") }
+                } else if loc == "t" {
+                    in_text = !empty
+                } else if loc == "rPh" {
+                    if !empty { phonetic += 1 }
+                }
+            },
+            .Close { name } => {
+                let loc = xml_local(name)
+                if loc == "si" {
+                    strings.push(current.clone())
+                    current = ""
+                } else if loc == "t" {
+                    in_text = false
+                } else if loc == "rPh" {
+                    if phonetic > 0 { phonetic -= 1 }
+                }
+            },
+            .Text { text } => {
+                if in_text && phonetic == 0 { current.push(text) }
+            },
+        }
+    }
+    strings
+}
+
+priv fn worksheet(events: [XmlEvent], shared: [str], mut out: str) {
+    let row: Vec<str> = []
+    let ty = "n"
+    let value: str = ""
+    let in_value = false
+    let inline = false
+    let in_text = false
+    let phonetic: u64 = 0
+    for ev in events {
+        if out.len >= OFFICE_MAX_CHARS { break }
+        match ev {
+            .Open { name, attrs, empty } => {
+                let loc = xml_local(name)
+                if loc == "row" {
+                    row.clear()
+                } else if loc == "c" {
+                    ty = xml_attr(attrs, "t") ?? "n"
+                    value = ""
+                } else if loc == "v" {
+                    in_value = !empty
+                } else if loc == "is" {
+                    inline = !empty
+                } else if loc == "t" {
+                    in_text = !empty
+                } else if loc == "rPh" {
+                    if !empty { phonetic += 1 }
+                }
+            },
+            .Close { name } => {
+                let loc = xml_local(name)
+                if loc == "row" {
+                    if row.len() > 0 { add_line(mut out, join_tabs(row.view_of())) }
+                } else if loc == "c" {
+                    let shown: str = if ty == "s" {
+                        let idx = std.num.parse_u64(value.trim()) ?? 1000000000u64
+                        if idx < shared.len() { shared[idx].clone() } else { "" }
+                    } else if ty == "b" || ty == "e" {
+                        ""
+                    } else {
+                        value.clone()
+                    }
+                    let cell = shown.trim()
+                    if cell.len > 0 { row.push(cell.clone()) }
+                } else if loc == "v" {
+                    in_value = false
+                } else if loc == "is" {
+                    inline = false
+                } else if loc == "t" {
+                    in_text = false
+                } else if loc == "rPh" {
+                    if phonetic > 0 { phonetic -= 1 }
+                }
+            },
+            .Text { text } => {
+                if in_value || (inline && in_text && phonetic == 0) { value.push(text) }
+            },
+        }
+    }
+}
+
+priv fn xlsx_text(z: [u8]) -> Result<str, str> {
+    let wb = match zip_entry(z, "xl/workbook.xml") { .Some(b) => b, .None => return .Err("not an xlsx file") }
+    let wb_evs = xml_events(wb.view_of())
+    let rels = relationships(z, "xl/_rels/workbook.xml.rels", "xl")
+    let shared: Vec<str> = []
+    for r in rels.view_of() {
+        if r.ty.ends_with("/sharedStrings") {
+            if zip_entry(z, r.target) is .Some(bytes) {
+                let sev = xml_events(bytes.view_of())
+                shared = shared_strings(sev.view_of())
+                break
+            }
+        }
+    }
+    let out: str = ""
+    for ev in wb_evs.view_of() {
+        match ev {
+            .Open { name, attrs, .. } => {
+                if xml_local(name) == "sheet" {
+                    let rid = xml_attr(attrs, ":id") ?? ""
+                    match find_rel(rels.view_of(), rid) {
+                        .Some(link) => {
+                            if link.ty.ends_with("/worksheet") {
+                                if zip_entry(z, link.target) is .Some(bytes) {
+                                    let sev = xml_events(bytes.view_of())
+                                    add_paragraph(mut out)
+                                    add_line(mut out, xml_attr(attrs, "name") ?? "")
+                                    worksheet(sev.view_of(), shared.view_of(), mut out)
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    .Ok(out.trim())
+}
+
+priv fn drawing_text(events: [XmlEvent], mut out: str) {
+    let paragraph: str = ""
+    let in_text = false
+    let field: u64 = 0
+    for ev in events {
+        if out.len >= OFFICE_MAX_CHARS { break }
+        match ev {
+            .Open { name, empty, .. } => {
+                let loc = xml_local(name)
+                if loc == "t" {
+                    in_text = !empty
+                } else if loc == "fld" {
+                    if !empty { field += 1 }
+                }
+            },
+            .Close { name } => {
+                let loc = xml_local(name)
+                if loc == "t" {
+                    in_text = false
+                } else if loc == "fld" {
+                    if field > 0 { field -= 1 }
+                } else if loc == "p" {
+                    let text = paragraph.trim()
+                    if text.len > 0 { add_line(mut out, text) }
+                    paragraph = ""
+                }
+            },
+            .Text { text } => {
+                if in_text && field == 0 { paragraph.push(text) }
+            },
+        }
+    }
+}
+
+priv fn dirname_of(path: str) -> str {
+    parent_dir(path)
+}
+
+priv fn basename_of(path: str) -> str {
+    base_name(path)
+}
+
+priv fn pptx_text(z: [u8]) -> Result<str, str> {
+    let deck = match zip_entry(z, "ppt/presentation.xml") { .Some(b) => b, .None => return .Err("not a pptx file") }
+    let rels = relationships(z, "ppt/_rels/presentation.xml.rels", "ppt")
+    let deck_evs = xml_events(deck.view_of())
+    let slides: Vec<str> = []
+    for ev in deck_evs.view_of() {
+        match ev {
+            .Open { name, attrs, .. } => {
+                if xml_local(name) == "sldId" {
+                    let rid = xml_attr(attrs, ":id") ?? ""
+                    if find_rel(rels.view_of(), rid) is .Some(link) {
+                        if link.ty.ends_with("/slide") { slides.push(link.target.clone()) }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    let out: str = ""
+    for slide in slides.view_of() {
+        if zip_entry(z, slide) is .Some(bytes) {
+            add_paragraph(mut out)
+            let sev = xml_events(bytes.view_of())
+            drawing_text(sev.view_of(), mut out)
+            let dir = dirname_of(slide)
+            let base = basename_of(slide)
+            let rels_path = "${dir}/_rels/${base}.rels"
+            let srels = relationships(z, rels_path, dir)
+            for r in srels.view_of() {
+                if r.ty.ends_with("/notesSlide") {
+                    if zip_entry(z, r.target) is .Some(nbytes) {
+                        let nev = xml_events(nbytes.view_of())
+                        drawing_text(nev.view_of(), mut out)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    .Ok(out.trim())
+}
+
+priv fn ods_text(events: [XmlEvent], mut out: str) {
+    let row: Vec<str> = []
+    let cell: str = ""
+    let in_cell = false
+    let boolean = false
+    let in_paragraph: u64 = 0
+    let paragraph: str = ""
+    let skipped: u64 = 0
+    for ev in events {
+        if out.len >= OFFICE_MAX_CHARS { break }
+        match ev {
+            .Open { name, attrs, empty } => {
+                let loc = xml_local(name)
+                if loc == "table-row" {
+                    row.clear()
+                } else if loc == "table-cell" || loc == "covered-table-cell" {
+                    boolean = (xml_attr(attrs, "office:value-type") ?? "") == "boolean"
+                    in_cell = !empty
+                    cell = ""
+                } else if loc == "p" || loc == "h" {
+                    if !empty {
+                        in_paragraph += 1
+                        paragraph = ""
+                    }
+                } else if loc == "s" || loc == "tab" || loc == "line-break" {
+                    if in_paragraph > 0 { paragraph.push(" ") }
+                } else if loc == "creator" || loc == "date" {
+                    if !empty { skipped += 1 }
+                }
+            },
+            .Close { name } => {
+                let loc = xml_local(name)
+                if loc == "table-row" {
+                    if row.len() > 0 { add_line(mut out, join_tabs(row.view_of())) }
+                } else if loc == "table-cell" || loc == "covered-table-cell" {
+                    let text = cell.trim()
+                    if text.len > 0 && !boolean { row.push(text.clone()) }
+                    in_cell = false
+                } else if loc == "p" || loc == "h" {
+                    if in_paragraph > 0 { in_paragraph -= 1 }
+                    let text = paragraph.trim()
+                    if text.len > 0 {
+                        if in_cell {
+                            if cell.len > 0 { cell.push(" ") }
+                            cell.push(text)
+                        } else {
+                            add_line(mut out, text)
+                        }
+                    }
+                    paragraph = ""
+                } else if loc == "creator" || loc == "date" {
+                    if skipped > 0 { skipped -= 1 }
+                }
+            },
+            .Text { text } => {
+                if in_paragraph > 0 && skipped == 0 { paragraph.push(text) }
+            },
+        }
+    }
+}
+
+priv fn odp_text(events: [XmlEvent], mut out: str) {
+    let paragraph: str = ""
+    let in_paragraph: u64 = 0
+    let skipped: u64 = 0
+    for ev in events {
+        if out.len >= OFFICE_MAX_CHARS { break }
+        match ev {
+            .Open { name, empty, .. } => {
+                let loc = xml_local(name)
+                if loc == "page" {
+                    add_paragraph(mut out)
+                } else if loc == "p" || loc == "h" {
+                    if !empty {
+                        in_paragraph += 1
+                        paragraph = ""
+                    }
+                } else if loc == "s" || loc == "tab" {
+                    if in_paragraph > 0 { paragraph.push(" ") }
+                } else if loc == "line-break" {
+                    if in_paragraph > 0 { paragraph.push("\n") }
+                } else if loc == "page-number" || loc == "date-time" || loc == "creator" || loc == "date" {
+                    if !empty { skipped += 1 }
+                }
+            },
+            .Close { name } => {
+                let loc = xml_local(name)
+                if loc == "p" || loc == "h" {
+                    if in_paragraph > 0 { in_paragraph -= 1 }
+                    let text = paragraph.trim()
+                    if text.len > 0 { add_line(mut out, text) }
+                    paragraph = ""
+                } else if loc == "page-number" || loc == "date-time" || loc == "creator" || loc == "date" {
+                    if skipped > 0 { skipped -= 1 }
+                }
+            },
+            .Text { text } => {
+                if in_paragraph > 0 && skipped == 0 { paragraph.push(text) }
+            },
+        }
+    }
+}
+
+priv fn word_text(events: [XmlEvent], mut out: str) {
+    let paragraph: str = ""
+    let skipped: u64 = 0
+    for ev in events {
+        if out.len >= OFFICE_MAX_CHARS { break }
+        match ev {
+            .Open { name, empty, .. } => {
+                let loc = xml_local(name)
+                if loc == "br" || loc == "cr" {
+                    if !empty { paragraph.push("\n") }
+                } else if loc == "tab" || loc == "s" {
+                    if !empty { paragraph.push(" ") }
+                } else if loc == "creator" || loc == "date" {
+                    if !empty { skipped += 1 }
+                }
+            },
+            .Close { name } => {
+                let loc = xml_local(name)
+                if loc == "p" || loc == "h" {
+                    let text = paragraph.trim()
+                    if text.len > 0 { add_line(mut out, text) }
+                    paragraph = ""
+                } else if loc == "creator" || loc == "date" {
+                    if skipped > 0 { skipped -= 1 }
+                }
+            },
+            .Text { text } => {
+                if skipped == 0 { paragraph.push(text) }
+            },
+        }
+    }
+    let tail = paragraph.trim()
+    if tail.len > 0 { add_line(mut out, tail) }
+}
+
+/// Extracts document text from an Office Open XML / OpenDocument zip (docx, odt, xlsx, ods,
+/// pptx, odp). Encrypted (compound-file) documents fail as password-protected.
+pub fn office_text(zip: Vec<u8>, ext: str) -> Result<str, str> {
+    let z: [u8] = zip
+    if z.len >= 8u64 && z[0] == 0xD0u8 && z[1] == 0xCFu8 && z[2] == 0x11u8 && z[3] == 0xE0u8
+        && z[4] == 0xA1u8 && z[5] == 0xB1u8 && z[6] == 0x1Au8 && z[7] == 0xE1u8 {
+        return .Err("password-protected")
+    }
+    if ext == "xlsx" { return xlsx_text(z) }
+    if ext == "pptx" { return pptx_text(z) }
+    let part_name = if ext == "docx" { "word/document.xml" } else { "content.xml" }
+    let bytes = match zip_entry(z, part_name) { .Some(b) => b, .None => return .Err("not a ${ext} file") }
+    let evs = xml_events(bytes.view_of())
+    let out: str = ""
+    if ext == "ods" {
+        ods_text(evs.view_of(), mut out)
+    } else if ext == "odp" {
+        odp_text(evs.view_of(), mut out)
+    } else {
+        word_text(evs.view_of(), mut out)
+    }
+    .Ok(out.trim())
+}
+
+// MARK: RTF
+
+priv fn is_letter_u32(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+priv fn is_digit_u32(c: u32) -> bool { c >= 48 && c <= 57 }
+
+priv fn rtf_hex(c: u32) -> u32 {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else { 0 }
+}
+
+priv fn push_win1252(mut out: str, b: u8) {
+    let v: u32 = b.to_u32()
+    let mapped: u32 = if b == 0x80u8 { 0x20ACu32 }
+        else if b == 0x82u8 { 0x201Au32 }
+        else if b == 0x83u8 { 0x0192u32 }
+        else if b == 0x84u8 { 0x201Eu32 }
+        else if b == 0x85u8 { 0x2026u32 }
+        else if b == 0x86u8 { 0x2020u32 }
+        else if b == 0x87u8 { 0x2021u32 }
+        else if b == 0x88u8 { 0x02C6u32 }
+        else if b == 0x89u8 { 0x2030u32 }
+        else if b == 0x8Au8 { 0x0160u32 }
+        else if b == 0x8Bu8 { 0x2039u32 }
+        else if b == 0x8Cu8 { 0x0152u32 }
+        else if b == 0x8Eu8 { 0x017Du32 }
+        else if b == 0x91u8 { 0x2018u32 }
+        else if b == 0x92u8 { 0x2019u32 }
+        else if b == 0x93u8 { 0x201Cu32 }
+        else if b == 0x94u8 { 0x201Du32 }
+        else if b == 0x95u8 { 0x2022u32 }
+        else if b == 0x96u8 { 0x2013u32 }
+        else if b == 0x97u8 { 0x2014u32 }
+        else if b == 0x98u8 { 0x02DCu32 }
+        else if b == 0x99u8 { 0x2122u32 }
+        else if b == 0x9Au8 { 0x0161u32 }
+        else if b == 0x9Bu8 { 0x203Au32 }
+        else if b == 0x9Cu8 { 0x0153u32 }
+        else if b == 0x9Eu8 { 0x017Eu32 }
+        else if b == 0x9Fu8 { 0x0178u32 }
+        else { v }
+    std.text.push_scalar(mut out, mapped)
+}
+
+priv fn rtf_skipped_group(w: str) -> bool {
+    match w {
+        "fonttbl" => true, "colortbl" => true, "stylesheet" => true, "info" => true, "pict" => true,
+        "header" => true, "footer" => true, "headerl" => true, "headerr" => true, "footerl" => true,
+        "footerr" => true, "listtable" => true, "listoverridetable" => true, "rsidtbl" => true,
+        "generator" => true, "themedata" => true, "colorschememapping" => true, "datastore" => true,
+        "xmlnstbl" => true, "latentstyles" => true, "pgdsctbl" => true, "filetbl" => true, "revtbl" => true,
+        "fldinst" => true, "object" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_rtf_int(s: str) -> i64 {
+    if s.len == 0 { return 0i64 }
+    let neg = s.byte(0) == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    let v: i64 = 0i64
+    let i = start
+    while i < s.len {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        v = v * 10i64 + (b - 48u8).to_i64()
+        i += 1
+    }
+    if neg { -v } else { v }
+}
+
+/// Rich Text Format reduced to its words: control words dropped (paragraph breaks and tabs
+/// kept), escapes decoded, destinations like the font table skipped. Port of DigUp's RTF.text.
+pub fn rtf_text(rtf: str) -> str {
+    let cs: Vec<u32> = []
+    for c: u32 in rtf.chars() { cs.push(c) }
+    let n = cs.len()
+    let out: str = ""
+    let mut_i: u64 = 0
+    let skip_depth: u64 = 0
+    let unicode_skip: u64 = 1
+    let pending_skip: u64 = 0
+    while mut_i < n {
+        let c = cs[mut_i]
+        if skip_depth > 0 {
+            if c == 123 { skip_depth += 1 }
+            else if c == 125 { skip_depth -= 1 }
+            else if c == 92 { mut_i += 1 }
+            mut_i += 1
+            continue
+        }
+        if c == 123 { // '{'
+            let j0 = mut_i + 1u64
+            if j0 < n && cs[j0] == 92u32 {
+                let j1 = j0 + 1u64
+                if j1 < n && cs[j1] == 42u32 { // '*'
+                    skip_depth = 1
+                    mut_i = j1 + 1u64
+                    continue
+                }
+                let mut_j = j1
+                let word: str = ""
+                while mut_j < n && is_letter_u32(cs[mut_j]) && word.len < 32 {
+                    std.text.push_scalar(mut word, cs[mut_j])
+                    mut_j += 1
+                }
+                if rtf_skipped_group(word) {
+                    skip_depth = 1
+                    mut_i = mut_j
+                    continue
+                }
+            }
+            mut_i += 1
+        } else if c == 125 { // '}'
+            mut_i += 1
+        } else if c == 92 { // backslash
+            mut_i += 1
+            if mut_i >= n { break }
+            let next = cs[mut_i]
+            if next == 39 { // '\''
+                if mut_i + 2u64 < n {
+                    let b = (rtf_hex(cs[mut_i + 1u64]) * 16u32 + rtf_hex(cs[mut_i + 2u64])).to_u8()
+                    if pending_skip > 0 { pending_skip -= 1 } else { push_win1252(mut out, b) }
+                    mut_i += 3u64
+                } else {
+                    mut_i += 1
+                }
+            } else if is_letter_u32(next) {
+                let mut_j = mut_i
+                let word: str = ""
+                while mut_j < n && is_letter_u32(cs[mut_j]) {
+                    std.text.push_scalar(mut word, cs[mut_j])
+                    mut_j += 1
+                }
+                let num: str = ""
+                if mut_j < n && cs[mut_j] == 45 {
+                    num.push("-")
+                    mut_j += 1
+                }
+                while mut_j < n && is_digit_u32(cs[mut_j]) {
+                    std.text.push_scalar(mut num, cs[mut_j])
+                    mut_j += 1
+                }
+                if mut_j < n && cs[mut_j] == 32 { mut_j += 1 }
+                if word == "par" || word == "line" || word == "sect" || word == "page" || word == "row" {
+                    std.text.push_scalar(mut out, 10u32)
+                } else if word == "tab" || word == "cell" {
+                    std.text.push_scalar(mut out, 9u32)
+                } else if word == "emdash" { out.push("—")
+                } else if word == "endash" { out.push("–")
+                } else if word == "lquote" { out.push("‘")
+                } else if word == "rquote" { out.push("’")
+                } else if word == "ldblquote" { out.push("“")
+                } else if word == "rdblquote" { out.push("”")
+                } else if word == "bullet" { out.push("•")
+                } else if word == "uc" {
+                    let nv = parse_rtf_int(num)
+                    unicode_skip = if nv > 0 { nv.to_u64() } else { 0u64 }
+                } else if word == "u" {
+                    let nv = parse_rtf_int(num)
+                    if nv > -65536i64 && nv < 65536i64 {
+                        let scalar: u32 = if nv < 0 { (nv + 65536i64).to_u32() } else { nv.to_u32() }
+                        std.text.push_scalar(mut out, scalar)
+                    }
+                    pending_skip = unicode_skip
+                }
+                mut_i = mut_j
+            } else {
+                if next == 92 || next == 123 || next == 125 { std.text.push_scalar(mut out, next) }
+                else if next == 126 { std.text.push_scalar(mut out, 32u32) }
+                else if next == 10 || next == 13 { std.text.push_scalar(mut out, 10u32) }
+                mut_i += 1
+            }
+        } else if c == 13 || c == 10 {
+            mut_i += 1
+        } else {
+            if pending_skip > 0 { pending_skip -= 1 } else { std.text.push_scalar(mut out, c) }
+            mut_i += 1
+        }
+    }
+    out
+}
+
+// MARK: Tests
+
+struct ZipIn { pub name: str, pub data: Vec<u8> }
+
+priv fn push_u16(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xffu16).to_u8())
+    b.push((v >> 8).to_u8())
+}
+
+priv fn push_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xffu32).to_u8())
+    b.push(((v >> 8) & 0xffu32).to_u8())
+    b.push(((v >> 16) & 0xffu32).to_u8())
+    b.push(((v >> 24) & 0xffu32).to_u8())
+}
+
+/// Builds a stored (method 0) ZIP archive for tests.
+priv fn make_zip(entries: Vec<ZipIn>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let offsets: Vec<u64> = []
+    let names: Vec<str> = []
+    let datas: Vec<Vec<u8>> = []
+    for e in entries.view_of() {
+        offsets.push(out.len())
+        names.push(e.name.clone())
+        let d: Vec<u8> = []
+        for b in e.data.view_of() { d.push(b) }
+        datas.push(d)
+        push_u32(mut out, 0x04034b50u32)
+        push_u16(mut out, 20u16); push_u16(mut out, 0u16); push_u16(mut out, 0u16)
+        push_u16(mut out, 0u16); push_u16(mut out, 0u16)
+        push_u32(mut out, 0u32)
+        push_u32(mut out, e.data.len().to_u32()); push_u32(mut out, e.data.len().to_u32())
+        push_u16(mut out, e.name.len().to_u16()); push_u16(mut out, 0u16)
+        for i in 0..e.name.len() { out.push(e.name.byte(i)) }
+        for i in 0..e.data.len() { out.push(e.data[i]) }
+    }
+    let cd_start = out.len()
+    let ei: u64 = 0
+    while ei < names.len() {
+        push_u32(mut out, 0x02014b50u32)
+        push_u16(mut out, 20u16); push_u16(mut out, 20u16); push_u16(mut out, 0u16); push_u16(mut out, 0u16)
+        push_u16(mut out, 0u16); push_u16(mut out, 0u16)
+        push_u32(mut out, 0u32)
+        push_u32(mut out, datas[ei].len().to_u32()); push_u32(mut out, datas[ei].len().to_u32())
+        push_u16(mut out, names[ei].len().to_u16()); push_u16(mut out, 0u16); push_u16(mut out, 0u16)
+        push_u16(mut out, 0u16); push_u16(mut out, 0u16); push_u32(mut out, 0u32)
+        push_u32(mut out, offsets[ei].to_u32())
+        for i in 0..names[ei].len() { out.push(names[ei].byte(i)) }
+        ei += 1
+    }
+    let cd_len = out.len() - cd_start
+    push_u32(mut out, 0x06054b50u32)
+    push_u16(mut out, 0u16); push_u16(mut out, 0u16)
+    push_u16(mut out, names.len().to_u16()); push_u16(mut out, names.len().to_u16())
+    push_u32(mut out, cd_len.to_u32()); push_u32(mut out, cd_start.to_u32())
+    push_u16(mut out, 0u16)
+    out
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len { v.push(s.byte(i)); i += 1 }
+    v
+}
+
+test "zip_entry reads stored entries" {
+    let z = make_zip([ZipIn { name: "a/hello.txt", data: bytes_of("hello world") }, ZipIn { name: "b.bin", data: [1u8, 2u8, 3u8] }])
+    assert zip_entry(z.view_of(), "a/hello.txt") is .Some(b) && b.len() == 11 && b[0] == 104u8
+    assert zip_entry(z.view_of(), "b.bin") is .Some(c) && c.len() == 3 && c[2] == 3u8
+    assert zip_entry(z.view_of(), "missing") is .None
+}
+
+test "office_text reads docx paragraphs and entities" {
+    let doc = "<w:document><w:body><w:p><w:r><w:t>Hello &amp; welcome</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t><w:t xml:space=\"preserve\"> line</w:t></w:r></w:p></w:body></w:document>"
+    let z = make_zip([ZipIn { name: "word/document.xml", data: bytes_of(doc) }])
+    let r = office_text(z, "docx")
+    assert r is .Ok(t) && t == "Hello & welcome\nSecond line"
+}
+
+test "office_text reads xlsx sheets, shared strings and numbers" {
+    let wb = "<workbook><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"
+    let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"http://x/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://x/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>"
+    let sst = "<sst><si><t>Name</t></si><si><t>Alice</t></si></sst>"
+    let sheet = "<worksheet><sheetData><row r=\"1\"><c t=\"s\"><v>0</v></c><c t=\"s\"><v>1</v></c></row><row r=\"2\"><c><v>42</v></c><c t=\"b\"><v>1</v></c></row></sheetData></worksheet>"
+    let z = make_zip([
+        ZipIn { name: "xl/workbook.xml", data: bytes_of(wb) },
+        ZipIn { name: "xl/_rels/workbook.xml.rels", data: bytes_of(rels) },
+        ZipIn { name: "xl/sharedStrings.xml", data: bytes_of(sst) },
+        ZipIn { name: "xl/worksheets/sheet1.xml", data: bytes_of(sheet) },
+    ])
+    let r = office_text(z, "xlsx")
+    assert r is .Ok(t) && t == "Data\nName\tAlice\n42"
+}
+
+test "office_text reads pptx slides with notes" {
+    let deck = "<p:presentation><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+    let drels = "<Relationships><Relationship Id=\"rId1\" Type=\"http://x/slide\" Target=\"slides/slide1.xml\"/></Relationships>"
+    let slide = "<p:sld><a:p><a:r><a:t>Slide title</a:t></a:r></a:p></p:sld>"
+    let srels = "<Relationships><Relationship Id=\"rId2\" Type=\"http://x/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/></Relationships>"
+    let notes = "<p:notes><a:p><a:r><a:t>Speaker note</a:t></a:r></a:p></p:notes>"
+    let z = make_zip([
+        ZipIn { name: "ppt/presentation.xml", data: bytes_of(deck) },
+        ZipIn { name: "ppt/_rels/presentation.xml.rels", data: bytes_of(drels) },
+        ZipIn { name: "ppt/slides/slide1.xml", data: bytes_of(slide) },
+        ZipIn { name: "ppt/slides/_rels/slide1.xml.rels", data: bytes_of(srels) },
+        ZipIn { name: "ppt/notesSlides/notesSlide1.xml", data: bytes_of(notes) },
+    ])
+    let r = office_text(z, "pptx")
+    assert r is .Ok(t) && t == "Slide title\nSpeaker note"
+}
+
+test "rtf_text strips control words and decodes escapes" {
+    let src = "{\\rtf1\\ansi Hello \\b world\\b0\\par second\\'92s line}{"
+    let s = rtf_text(src)
+    assert s == "Hello world\nsecond’s line"
+}
