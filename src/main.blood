@@ -1,0 +1,144 @@
+/// digup CLI: index folders and search the local index. Ported from DigUp's digup CLI,
+/// starting with text documents and code (embeddings and media extractors follow).
+namespace digup
+
+pub const VERSION: str = "0.1.0"
+
+priv fn usage() -> str {
+    "digup ${VERSION} (blood) — describe it, dig it up.\n\nusage:\n  digup index <folder>... [--db PATH] [--code] [--include-datasets]\n  digup search <query...> [--db PATH] [-n N]\n  digup --version | --help\n"
+}
+
+priv fn default_db_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/.digup/index.sqlite"
+}
+
+priv fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let cmd = if a.len() > 0 { a[0].clone() } else { "" }
+    if cmd == "--version" || cmd == "-V" {
+        std.sys.Stdio.write_out("digup ${VERSION} (blood)\n")?
+        return 0
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if cmd == "" {
+        std.sys.Stdio.write_out(usage())?
+        return 2
+    }
+    if cmd != "index" && cmd != "search" {
+        std.sys.Stdio.write_out("digup: unknown command '${cmd}'\n${usage()}")?
+        return 2
+    }
+    let db_path = default_db_path()
+    let code = false
+    let include_datasets = false
+    let limit: u64 = 20
+    let pos: Vec<str> = []
+    let i: u64 = 1
+    while i < a.len() {
+        let arg = a[i]
+        if arg == "--db" && i + 1 < a.len() {
+            db_path = a[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--code" {
+            code = true
+            i += 1
+            continue
+        }
+        if arg == "--include-datasets" {
+            include_datasets = true
+            i += 1
+            continue
+        }
+        if (arg == "-n" || arg == "--limit") && i + 1 < a.len() {
+            limit = std.num.parse_u64(a[i + 1]) ?? 20
+            i += 2
+            continue
+        }
+        pos.push(arg.clone())
+        i += 1
+    }
+    if cmd == "index" {
+        let rc = run_index(pos, db_path, code, include_datasets)?
+        return rc
+    }
+    let rc = run_search(pos, db_path, limit)?
+    rc
+}
+
+priv fn run_index(pos: Vec<str>, db_path: str, code: bool, include_datasets: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if pos.len() == 0 {
+        std.sys.Stdio.write_out("digup index: name at least one folder\n${usage()}")?
+        return 2
+    }
+    let options = IndexOptions.new()
+    options.code = code
+    options.include_datasets = include_datasets
+    let home = std.sys.Env.var("HOME") ?? ""
+    let db = open_index(db_path)?
+    match try index_roots(mut db, pos.view_of(), options, home) {
+        .Ok(st) => {
+            bsqlite.Database.close(move db)
+            let out: str = "indexed ${st.indexed} files (${st.chunks} chunks), skipped ${st.skipped}, pending ${st.pending}, scanned ${st.scanned}\ndb: ${db_path}\n"
+            std.sys.Stdio.write_out(out)?
+            0
+        },
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+priv fn run_search(pos: Vec<str>, db_path: str, limit: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if pos.len() == 0 {
+        std.sys.Stdio.write_out("digup search: give some words\n${usage()}")?
+        return 2
+    }
+    let query: str = ""
+    for w in pos {
+        if query.len > 0 { query.push(" ") }
+        query.push(w)
+    }
+    let db = open_index(db_path)?
+    match try keyword_search(mut db, query, limit) {
+        .Ok(hits) => {
+            bsqlite.Database.close(move db)
+            let out: str = ""
+            if hits.len() == 0 {
+                out.push("no matches for: ${query}\n")
+            } else {
+                let rank: u64 = 1
+                for h in hits {
+                    out.push("${rank}. ${h.path}  (${h.kind.as_str()}/${h.segment.as_str()})\n")
+                    if h.excerpt is .Some(ex) { out.push("   ${ex}\n") }
+                    rank += 1
+                }
+            }
+            std.sys.Stdio.write_out(out)?
+            0
+        },
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let a = std.os.args()
+    let code: u8 = try {
+        run_cli(a)?
+    } catch {
+        _ => 1
+    }
+    code
+}
+
+test "cli version string is present" {
+    assert VERSION == "0.1.0"
+}

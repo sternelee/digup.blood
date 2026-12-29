@@ -1,0 +1,9 @@
+.tools/
+.blood-cache/
+.blood-store/
+build/
+models/
+*.sqlite-wal
+*.sqlite-shm
+.probe/
+.package*.blood-tmp-*

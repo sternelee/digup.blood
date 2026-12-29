@@ -1,0 +1,199 @@
+/// The on-disk index: one SQLite file with files, their segments (fp16 vectors later) and an FTS5 table.
+/// Schema follows DigUp's IndexStore v5 (same tables and columns).
+namespace digup
+
+pub const SCHEMA_VERSION: i64 = 5
+
+pub struct SearchHit {
+    pub path: str,
+    pub kind: FileKind,
+    pub segment: SegmentKind,
+    pub loc: Option<f64>,
+    pub loc_end: Option<f64>,
+    pub excerpt: Option<str>,
+    pub keyword_rank: u64,
+    pub bm25: f64,
+}
+
+/// Opens (creating when missing) the index database at `path` and migrates it.
+pub fn open_index(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    match try init_schema(mut db) {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let version: i64 = 0
+    let rs = db.query("PRAGMA user_version")?
+    if rs.cell(0, 0) is .Some(v) {
+        if v.as_i64() is .Some(n) { version = n }
+    }
+    if version > SCHEMA_VERSION {
+        fail bsqlite.Error.Unsupported
+    }
+    if version == SCHEMA_VERSION { return }
+    if version == 0 {
+        let _ = db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, inode INTEGER NOT NULL, device INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', detail TEXT, info TEXT, indexed_at REAL)")?
+        let _ = db.exec("CREATE INDEX files_inode ON files(device, inode)")?
+        let _ = db.exec("CREATE INDEX files_state ON files(state, kind)")?
+        let _ = db.exec("CREATE TABLE segments(id INTEGER PRIMARY KEY, file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, kind TEXT NOT NULL, modality TEXT NOT NULL, loc REAL, loc_end REAL, excerpt TEXT, vec BLOB)")?
+        let _ = db.exec("CREATE INDEX segments_file ON segments(file)")?
+        let _ = db.exec("CREATE VIRTUAL TABLE fts USING fts5(name, body, tokenize = 'porter unicode61 remove_diacritics 2')")?
+        let _ = db.exec("PRAGMA user_version = 5")?
+    } else {
+        fail bsqlite.Error.Unsupported
+    }
+}
+
+pub fn get_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT value FROM meta WHERE key = ?", [bsqlite.OwnedVal.text(key)])?
+    if rs.cell(0, 0) is .Some(v) { if v.as_str() is .Some(s) { return .Some(s.clone()) } }
+    .None
+}
+
+pub fn set_meta(mut db: bsqlite.Database, key: str, value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)])?
+}
+
+/// Inserts or updates one file row, returning its id.
+pub fn upsert_file(mut db: bsqlite.Database, c: Candidate, state: str, detail: Option<str>) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let detail_val: bsqlite.OwnedVal = match detail {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let rs = db.returning_params("INSERT INTO files(path, kind, size, mtime, inode, device, state, detail) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET kind = excluded.kind, size = excluded.size, mtime = excluded.mtime, inode = excluded.inode, device = excluded.device, state = excluded.state, detail = excluded.detail RETURNING id", [
+        bsqlite.OwnedVal.text(c.path), bsqlite.OwnedVal.text(c.kind.as_str()), bsqlite.OwnedVal.Int(c.size.to_i64()),
+        bsqlite.OwnedVal.Real(c.mtime), bsqlite.OwnedVal.Int(c.inode.to_i64()), bsqlite.OwnedVal.Int(c.device.to_i64()),
+        bsqlite.OwnedVal.text(state), detail_val,
+    ])?
+    if rs.cell(0, 0) is .Some(v) { if v.as_i64() is .Some(id) { return id } }
+    fail bsqlite.Error.Corrupt
+}
+
+/// Removes a file's old segments and FTS rows (before writing fresh ones).
+pub fn clear_segments(mut db: bsqlite.Database, file_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM fts WHERE rowid IN (SELECT id FROM segments WHERE file = ?)", [bsqlite.OwnedVal.Int(file_id)])?
+    let _ = db.exec_params("DELETE FROM segments WHERE file = ?", [bsqlite.OwnedVal.Int(file_id)])?
+}
+
+/// Writes one segment and its FTS row (rowid shared with the segment id). Returns the segment id.
+pub fn insert_segment(mut db: bsqlite.Database, file_id: i64, kind: SegmentKind, modality: Modality, loc: Option<f64>, loc_end: Option<f64>, excerpt: Option<str>, name_words: str, body: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let loc_val: bsqlite.OwnedVal = match loc { .Some(x) => bsqlite.OwnedVal.Real(x), .None => bsqlite.OwnedVal.Null }
+    let end_val: bsqlite.OwnedVal = match loc_end { .Some(x) => bsqlite.OwnedVal.Real(x), .None => bsqlite.OwnedVal.Null }
+    let ex_val: bsqlite.OwnedVal = match excerpt { .Some(x) => bsqlite.OwnedVal.text(x), .None => bsqlite.OwnedVal.Null }
+    let _ = db.exec_params("INSERT INTO segments(file, kind, modality, loc, loc_end, excerpt, vec) VALUES(?, ?, ?, ?, ?, ?, NULL)", [
+        bsqlite.OwnedVal.Int(file_id), bsqlite.OwnedVal.text(kind.as_str()), bsqlite.OwnedVal.text(modality.as_str()),
+        loc_val, end_val, ex_val,
+    ])?
+    let id = bsqlite.Database.last_insert_rowid(db)
+    let _ = db.exec_params("INSERT INTO fts(rowid, name, body) VALUES(?, ?, ?)", [
+        bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(name_words), bsqlite.OwnedVal.text(body),
+    ])?
+    id
+}
+
+/// Builds an FTS5 MATCH expression from free text: every word (letters and digits only) is
+/// quoted and joined by spaces (implicit AND), so punctuation cannot break the query.
+pub fn match_expression(query: str) -> str {
+    let out: str = ""
+    let word: str = ""
+    for c: u32 in query.chars() {
+        if is_letter(c) || is_number(c) {
+            std.text.push_scalar(mut word, c)
+        } else if word.len > 0 {
+            append_term(mut out, word)
+            word = ""
+        }
+    }
+    if word.len > 0 { append_term(mut out, word) }
+    out
+}
+
+priv fn append_term(mut out: str, word: str) {
+    if out.len > 0 { out.push(" ") }
+    out.push("\"")
+    out.push(word)
+    out.push("\"")
+}
+
+/// Keyword search over the FTS5 table, best bm25 first.
+pub fn keyword_search(mut db: bsqlite.Database, query: str, limit: u64) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hits: Vec<SearchHit> = []
+    let expr = match_expression(std.text.lower(normalized(query)))
+    if expr.len == 0 { return hits }
+    let lim = if limit == 0 { 20i64 } else { limit.to_i64() }
+    let rs = db.query_params("SELECT fts.rowid, bm25(fts), f.path, f.kind, s.kind, s.loc, s.loc_end, s.excerpt FROM fts JOIN segments s ON s.id = fts.rowid JOIN files f ON f.id = s.file WHERE fts MATCH ? ORDER BY bm25(fts) LIMIT ?", [bsqlite.OwnedVal.text(expr), bsqlite.OwnedVal.Int(lim)])?
+    let i: u64 = 0
+    while i < rs.len() {
+        if rs.get(i) is .Some(row) {
+            let path = cell_str(row.vals.get_view(2))
+            let kind = FileKind.from_str(cell_str(row.vals.get_view(3)))
+            let seg = SegmentKind.from_str(cell_str(row.vals.get_view(4)))
+            let loc = cell_f64(row.vals.get_view(5))
+            let loc_end = cell_f64(row.vals.get_view(6))
+            let excerpt = cell_str_opt(row.vals.get_view(7))
+            let bm = cell_f64(row.vals.get_view(1))
+            if kind is .Some(k) && seg is .Some(sg) {
+                hits.push(SearchHit {
+                    path, kind: k, segment: sg, loc, loc_end, excerpt,
+                    keyword_rank: i + 1,
+                    bm25: match bm { .Some(v) => v, .None => 0.0 },
+                })
+            }
+        }
+        i += 1
+    }
+    hits
+}
+
+priv fn cell_str(v: Option<view bsqlite.OwnedVal>) -> str {
+    if v is .Some(x) { if x.as_str() is .Some(s) { return s.clone() } }
+    ""
+}
+
+priv fn cell_str_opt(v: Option<view bsqlite.OwnedVal>) -> Option<str> {
+    if v is .Some(x) { if x.as_str() is .Some(s) { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn cell_f64(v: Option<view bsqlite.OwnedVal>) -> Option<f64> {
+    if v is .Some(x) {
+        if x.as_f64() is .Some(f) { return .Some(f) }
+        if x.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    }
+    .None
+}
+
+test "store creates schema, writes a file and segments, and finds them by keyword" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        let c = Candidate { path: "/docs/notes.md", kind: .Doc, size: 12, mtime: 10.0, inode: 1, device: 1 }
+        let fid = upsert_file(mut db, c, "done", .None)?
+        let _ = insert_segment(mut db, fid, .Chunk, .None, .None, .None, .Some("the zebra crossed the river"), "notes.md", "the zebra crossed the river")?
+        let hits = keyword_search(mut db, "zebra", 10)?
+        assert hits.len() == 1
+        assert hits[0].path == "/docs/notes.md"
+        assert hits[0].kind == .Doc
+        assert hits[0].segment == .Chunk
+        let none = keyword_search(mut db, "walrus", 10)?
+        assert none.len() == 0
+        // Re-indexing replaces old segments.
+        let fid2 = upsert_file(mut db, c, "done", .None)?
+        assert fid2 == fid
+        clear_segments(mut db, fid)?
+        assert keyword_search(mut db, "zebra", 10)?.len() == 0
+    }
+}
+
+test "match_expression quotes words and drops operators" {
+    let e = match_expression("retry  failed-call (backoff)")
+    assert e == "\"retry\" \"failed\" \"call\" \"backoff\""
+}

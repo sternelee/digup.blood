@@ -1,0 +1,280 @@
+/// What gets indexed. Ported from DigUpKit/Rules.swift and Platform/Portable/Files+Portable.swift.
+namespace digup
+
+pub enum Classification { Index(FileKind), Skip(str), Ignore }
+
+priv const SKIPPED_FOLDER_NAMES: [str; 8] = [
+    "node_modules", "bower_components", "venv", "site-packages", "__pycache__", "DerivedData", "Pods", "Carthage",
+]
+
+priv const PROJECT_MARKERS: [str; 14] = [
+    ".git", "package.json", "Package.swift", "pyproject.toml", "setup.py", "requirements.txt", "Cargo.toml",
+    "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile", "composer.json", "CMakeLists.txt",
+]
+
+priv const PROJECT_BUNDLE_EXTENSIONS: [str; 2] = ["xcodeproj", "xcworkspace"]
+
+priv const DOC_EXTENSIONS: [str; 16] = [
+    "txt", "text", "md", "markdown", "typ", "rtf", "docx", "doc", "odt", "html", "htm", "xlsx", "pptx", "ods", "odp",
+    "tex",
+]
+
+priv const PROTECTED_EXTENSIONS: [str; 1] = ["m4p"]
+
+priv const CODE_EXTENSIONS: [str; 69] = [
+    "py", "ipynb", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "swift", "tsx", "cts", "js", "jsx", "mjs",
+    "cjs", "go", "rs", "java", "kt", "kts", "scala", "rb", "php", "cs", "fs", "sh", "bash", "zsh", "fish", "ps1",
+    "lua", "pl", "r", "jl", "dart", "sql", "vue", "svelte", "css", "scss", "sass", "less", "json", "jsonl", "yaml",
+    "yml", "toml", "xml", "plist", "gradle", "cmake", "mk", "lock", "log", "csv", "tsv", "ini", "cfg", "conf",
+    "proto", "graphql", "tf", "nix", "zig", "hs", "ex",
+]
+
+priv const IMAGE_EXTENSIONS: [str; 32] = [
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "heif", "avif", "psd", "tga",
+    "pnm", "ppm", "pgm", "cr2", "nef", "arw", "dng", "raf", "orf", "rw2", "svg", "ico", "qoi", "xbm", "xpm", "jxl", "jp2",
+]
+
+priv const AUDIO_EXTENSIONS: [str; 16] = [
+    "mp3", "m4a", "m4b", "aac", "wav", "wave", "flac", "ogg", "oga", "opus", "aiff", "aif", "wma", "amr", "caf", "mka",
+]
+
+priv const VIDEO_EXTENSIONS: [str; 15] = [
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "3gp", "3g2", "mpg", "mpeg", "m2v", "ogv", "mxf",
+]
+
+priv const SCREENSHOT_PREFIXES: [str; 4] = ["Screenshot", "Screen Shot", "CleanShot", "SCR-"]
+
+// MARK: Code index rules
+
+priv const SOURCE_EXTENSIONS: [str; 78] = [
+    "py", "pyi", "pyx", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "m", "mm", "swift", "ts", "tsx", "mts",
+    "cts", "js", "jsx", "mjs", "cjs", "go", "rs", "java", "kt", "kts", "scala", "groovy", "rb", "php", "cs", "fs",
+    "sh", "bash", "zsh", "fish", "ps1", "lua", "pl", "pm", "r", "jl", "dart", "sql", "vue", "svelte", "astro",
+    "html", "htm", "css", "scss", "sass", "less", "gradle", "cmake", "mk", "proto", "graphql", "gql", "tf", "hcl",
+    "nix", "zig", "hs", "ex", "exs", "erl", "clj", "cljs", "elm", "ml", "mli", "vim", "el", "lisp", "asm", "s",
+]
+
+priv const CODE_TEXT_EXTENSIONS: [str; 9] = [
+    "md", "markdown", "rst", "adoc", "org", "typ", "txt", "yaml", "yml",
+]
+
+priv const CODE_FILE_NAMES: [str; 16] = [
+    "Makefile", "makefile", "GNUmakefile", "Dockerfile", "Containerfile", "Justfile", "justfile", "Rakefile",
+    "Gemfile", "Podfile", "Brewfile", "Procfile", "Vagrantfile", "Jenkinsfile", "CMakeLists.txt", "meson.build",
+]
+
+priv const CODE_SKIPPED_FOLDER_NAMES: [str; 26] = [
+    "vendor", "Vendor", "vendored", "third_party", "third-party", "thirdparty", "3rdparty", "external", "extern",
+    "deps", "build", "Build", "dist", "out", "target", "obj", "coverage", "htmlcov", "generated", "__generated__",
+    "wandb", "mlruns", "lightning_logs", "node_modules", ".venv", "venv",
+]
+
+priv const SECRET_TYPES: [str; 15] = [
+    "pem", "key", "p12", "pfx", "keystore", "jks", "ppk", "kdbx", "gpg", "asc", "crt", "cer", "der", "p8",
+    "mobileprovision",
+]
+
+priv const SECRET_PREFIXES: [str; 13] = [
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env", "secret", "credential", ".netrc", ".npmrc", ".pypirc",
+    "htpasswd", ".htpasswd", ".git-credentials",
+]
+
+priv const CACHE_TAG_SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
+
+/// Membership test on a compile-time list (linear scan; lists are small).
+pub fn list_has(xs: [str], word: str) -> bool {
+    for x in xs { if x == word { return true } }
+    false
+}
+
+/// Lowercased extension of a path, or "" when there is none.
+pub fn extension_of(path: str) -> str {
+    let n = path.len
+    if n == 0 { return "" }
+    let mut_i: u64 = n
+    while mut_i > 0 {
+        let b = path.byte(mut_i - 1)
+        if b == 47u8 { return "" }       // '/'
+        if b == 46u8 {                    // '.'
+            if mut_i == 1 || path.byte(mut_i - 2) == 47u8 { return "" }  // ".gitignore": no extension
+            return std.text.ascii_lower_str(path[mut_i..n].clone())
+        }
+        mut_i -= 1
+    }
+    ""
+}
+
+/// Last path component, or "" for a trailing slash.
+pub fn base_name(path: str) -> str {
+    let n = path.len
+    if n == 0 { return "" }
+    let mut_end = n
+    while mut_end > 0 && path.byte(mut_end - 1) == 47u8 { mut_end -= 1 }
+    let mut_start = mut_end
+    while mut_start > 0 && path.byte(mut_start - 1) != 47u8 { mut_start -= 1 }
+    path[mut_start..mut_end].clone()
+}
+
+/// Directory part of a path ("" when there is no separator).
+pub fn parent_dir(path: str) -> str {
+    let n = path.len
+    let mut_end = n
+    while mut_end > 0 && path.byte(mut_end - 1) == 47u8 { mut_end -= 1 }
+    let mut_i = mut_end
+    while mut_i > 0 && path.byte(mut_i - 1) != 47u8 { mut_i -= 1 }
+    if mut_i <= 1 { return "" }
+    path[0..(mut_i - 1)].clone()
+}
+
+/// File name without its extension, as DigUp's `deletingPathExtension().lastPathComponent`.
+pub fn stem_of(path: str) -> str {
+    let name = base_name(path)
+    let n = name.len
+    let mut_i = n
+    while mut_i > 1 {
+        let b = name.byte(mut_i - 1)
+        if b == 46u8 { return name[0..(mut_i - 1)].clone() }
+        mut_i -= 1
+    }
+    name
+}
+
+/// Keys, certificates, password and credential files: never read, wherever they are.
+pub fn is_secret(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    let ext = extension_of(lower)
+    if ext.len > 0 && list_has(SECRET_TYPES, ext) { return true }
+    for p in SECRET_PREFIXES { if lower.starts_with(p) { return true } }
+    false
+}
+
+/// A screenshot by name, or by living in a Screenshots folder.
+pub fn is_screenshot(path: str) -> bool {
+    let name = base_name(path)
+    for p in SCREENSHOT_PREFIXES { if name.starts_with(p) { return true } }
+    let parent = base_name(parent_dir(path))
+    std.text.ascii_lower_str(parent) == "screenshots"
+}
+
+/// The main index's classification, by extension (matches the portable DigUp rules).
+pub fn classify(path: str, options: IndexOptions) -> Classification {
+    let ext = extension_of(path)
+    if ext.len == 0 { return .Ignore }
+    if list_has(options.excluded_extensions, ext) { return .Skip("excluded type") }
+    if list_has(PROTECTED_EXTENSIONS, ext) { return .Skip("copy-protected") }
+    if ext == "ts" || ext == "mts" || ext == "m2ts" {
+        return if options.code { .Index(.Doc) } else { .Skip("code or data file") }
+    }
+    if list_has(DOC_EXTENSIONS, ext) { return .Index(.Doc) }
+    if list_has(CODE_EXTENSIONS, ext) || list_has(SOURCE_EXTENSIONS, ext) {
+        return if options.code { .Index(.Doc) } else { .Skip("code or data file") }
+    }
+    if ext == "pdf" { return .Index(.Pdf) }
+    if list_has(IMAGE_EXTENSIONS, ext) {
+        return .Index(if is_screenshot(path) { .Screenshot } else { .Image })
+    }
+    if list_has(VIDEO_EXTENSIONS, ext) { return .Index(.Video) }
+    if list_has(AUDIO_EXTENSIONS, ext) { return .Index(.Audio) }
+    .Ignore
+}
+
+/// What code search reads in the code folders: source files, a repo's docs and settings, and notebooks.
+pub fn classify_code(path: str, options: IndexOptions) -> Classification {
+    let name = base_name(path)
+    let ext = extension_of(path)
+    if list_has(options.excluded_extensions, ext) { return .Skip("excluded type") }
+    if is_secret(name) { return .Skip("key or password file") }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".min.js") || lower.ends_with(".min.mjs") || lower.ends_with(".min.css") {
+        return .Skip("minified")
+    }
+    if lower.starts_with("license") || lower.starts_with("licence") || lower.starts_with("copying")
+        || lower.starts_with("notice") {
+        return .Skip("license")
+    }
+    if list_has(SOURCE_EXTENSIONS, ext) || list_has(CODE_TEXT_EXTENSIONS, ext) || ext == "ipynb"
+        || list_has(CODE_FILE_NAMES, name) || name.starts_with("Dockerfile") {
+        return .Index(.Code)
+    }
+    if list_has(CODE_EXTENSIONS, ext) { return .Skip("data file") }
+    .Ignore
+}
+
+/// Why a folder is not walked into, or None.
+pub fn skip_reason_for_folder(path: str, home: str, excluded: [str]) -> Option<str> {
+    let name = base_name(path)
+    if list_has(SKIPPED_FOLDER_NAMES, name) { return .Some("developer folder") }
+    if name.ends_with(".noindex") { return .Some(".noindex folder") }
+    if path == "${home}/Library" { return .Some("~/Library") }
+    for ex in excluded {
+        if path == ex || path.starts_with("${ex}/") { return .Some("excluded folder") }
+    }
+    .None
+}
+
+/// A Cache Directory Tagging tag: the exact 43-byte signature, not just the filename.
+pub fn is_cache_directory(path: str) -> bool needs { std.sys.Fs } {
+    let tag = std.path.join(path, "CACHEDIR.TAG")
+    let text: str = std.sys.Fs.read_text(tag) ?? ""
+    if text.len < CACHE_TAG_SIGNATURE.len { return false }
+    text.starts_with(CACHE_TAG_SIGNATURE)
+}
+
+/// A folder holding a project marker makes it a code project: only screenshots count inside.
+pub fn is_project_root(path: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) ?? []
+    for e in entries {
+        if list_has(PROJECT_MARKERS, e.name) { return true }
+        if list_has(PROJECT_BUNDLE_EXTENSIONS, extension_of(e.name)) { return true }
+    }
+    false
+}
+
+/// Why code search does not go into a folder, or None (vendored/built code, submodule or worktree).
+pub fn code_skip_reason(path: str) -> Option<str> needs { std.sys.Fs } {
+    if list_has(CODE_SKIPPED_FOLDER_NAMES, base_name(path)) { return .Some("vendored or built code") }
+    let git = std.path.join(path, ".git")
+    let st: std.sys.Stat = try { std.sys.Fs.stat(git)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .Dir { return .Some("submodule or worktree") }
+    .None
+}
+
+test "extension_of and base_name handle paths" {
+    assert extension_of("/a/b/Photo.JPG") == "jpg"
+    assert extension_of("/a/.gitignore") == ""
+    assert extension_of("/a/b.c/d") == ""
+    assert base_name("/a/b/c.txt") == "c.txt"
+    assert base_name("/a/b/") == "b"
+    assert parent_dir("/a/b/c.txt") == "/a/b"
+    assert stem_of("/a/IMG_1234.HEIC") == "IMG_1234"
+}
+
+test "classify mirrors DigUp's portable rules" {
+    let o = IndexOptions.new()
+    if classify("/x/photo.PNG", o) is .Index(k) { assert k == .Image } else { assert false }
+    if classify("/x/Screenshot 2026-10-01 at 10.00.png", o) is .Index(k) { assert k == .Screenshot } else { assert false }
+    if classify("/x/Screenshots/2026.png", o) is .Index(k) { assert k == .Screenshot } else { assert false }
+    if classify("/x/doc.pdf", o) is .Index(k) { assert k == .Pdf } else { assert false }
+    if classify("/x/clip.mp4", o) is .Index(k) { assert k == .Video } else { assert false }
+    if classify("/x/song.m4a", o) is .Index(k) { assert k == .Audio } else { assert false }
+    if classify("/x/main.rs", o) is .Skip(why) { assert why == "code or data file" } else { assert false }
+    assert classify("/x/page.weirdext", o) is .Ignore
+    if classify("/x/song.m4p", o) is .Skip(why) { assert why == "copy-protected" } else { assert false }
+}
+
+test "secrets are skipped in the code index" {
+    let o = IndexOptions.new()
+    if classify_code("/repo/deploy/id_ed25519", o) is .Skip(why) { assert why == "key or password file" } else { assert false }
+    if classify_code("/repo/server.pem", o) is .Skip(why) { assert why == "key or password file" } else { assert false }
+    if classify_code("/repo/src/main.rs", o) is .Index(k) { assert k == .Code } else { assert false }
+    if classify_code("/repo/config.json", o) is .Skip(why) { assert why == "data file" } else { assert false }
+}
+
+test "folder skip reasons" {
+    let home = "/Users/me"
+    assert skip_reason_for_folder("/Users/me/proj/node_modules", home, []) == .Some("developer folder")
+    assert skip_reason_for_folder("/Users/me/Library", home, []) == .Some("~/Library")
+    assert skip_reason_for_folder("/Users/me/tmp/.noindex", home, []) == .Some(".noindex folder")
+    assert skip_reason_for_folder("/Users/me/temp", home, ["/Users/me/temp"]) == .Some("excluded folder")
+    assert skip_reason_for_folder("/Users/me/docs", home, []) == .None
+}

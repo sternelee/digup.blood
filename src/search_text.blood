@@ -1,0 +1,200 @@
+/// Text the way keyword search keeps it and matches it, so that a word is found however
+/// it was typed or extracted. Port of DigUpKit/SearchText.swift (NFKC compatibility mapping
+/// is not available yet; scalar-level cleanups below match the rest).
+namespace digup
+
+/// What DigUp's `SearchText.normalized` keeps: invisible formatting characters dropped,
+/// zero-width space becomes a word break, Arabic tatweel/harakat dropped, alef variants unified.
+pub fn normalized(text: str) -> str {
+    let out: str = ""
+    for c: u32 in text.chars() {
+        if c == 0x200B {
+            std.text.push_scalar(mut out, 0x20)
+        } else if is_dropped_format(c) {
+            // joiners, direction marks, soft hyphen, BOM, tatweel, harakat
+        } else if c == 0x0622 || c == 0x0623 || c == 0x0625 || c == 0x0671 {
+            std.text.push_scalar(mut out, 0x0627)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn is_dropped_format(c: u32) -> bool {
+    if c == 0x00AD || c == 0x061C || c == 0xFEFF { return true }
+    if c >= 0x200C && c <= 0x200F { return true }
+    if c >= 0x202A && c <= 0x202E { return true }
+    if c >= 0x2060 && c <= 0x2064 { return true }
+    if c >= 0x2066 && c <= 0x2069 { return true }
+    if c == 0x0640 || c == 0x0670 { return true }
+    if c >= 0x064B && c <= 0x065F { return true }
+    false
+}
+
+pub fn is_indic(v: u32) -> bool { v >= 0x0900 && v <= 0x0DFF }
+pub fn is_arabic(v: u32) -> bool { v >= 0x0600 && v <= 0x06FF }
+
+/// True for scripts that attach endings to words (Bengali, Hindi, Arabic): keyword search
+/// matches them as prefixes.
+pub fn inflects(word: str) -> bool {
+    for c: u32 in word.chars() {
+        if is_indic(c) || is_arabic(c) { return true }
+    }
+    false
+}
+
+pub fn is_whitespace(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C || c == 0xA0 || c == 0x1680 ||
+    (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Letters, roughly: ASCII and the major letter blocks. Combining marks count as letters,
+/// like DigUp's CharacterSet.letters (Bengali vowel signs, Arabic harakat).
+pub fn is_letter(c: u32) -> bool {
+    if (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) { return true }
+    if c < 0x80 { return false }
+    if c >= 0x00C0 && c <= 0x02AF { return true }
+    if c >= 0x0300 && c <= 0x036F { return true }
+    if c >= 0x0370 && c <= 0x1FFF { return true }
+    if c >= 0x2070 && c <= 0x218F { return true }
+    if c >= 0x2C00 && c <= 0xD7FF { return true }
+    if c >= 0xF900 && c <= 0xFDCF { return true }
+    if c >= 0xFDF0 && c <= 0xFFFD { return true }
+    if c >= 0x10000 && c <= 0x1FFFF { return true }
+    false
+}
+
+pub fn is_digit(c: u32) -> bool { c >= 0x30 && c <= 0x39 }
+
+/// Digits 0-9, or any Unicode digit block (approximate for non-ASCII).
+pub fn is_number(c: u32) -> bool {
+    is_digit(c) || (c >= 0x0660 && c <= 0x0669) || (c >= 0x09E6 && c <= 0x09EF) || (c >= 0x0966 && c <= 0x096F)
+}
+
+/// Whether text says something in words: at least a fifth of what isn't space is letters.
+pub fn has_words(text: str) -> bool {
+    let letters: u64 = 0
+    let others: u64 = 0
+    for c: u32 in text.chars() {
+        if is_whitespace(c) { continue }
+        if is_letter(c) { letters += 1 } else { others += 1 }
+    }
+    letters > 0 && letters * 4 >= others
+}
+
+/// Enough prose for a vector: `has_words`, and at least four words with a letter in them.
+pub fn has_prose(text: str) -> bool {
+    if !has_words(text) { return false }
+    let words: u64 = 0
+    let in_word: bool = false
+    let word_has_letter: bool = false
+    for c: u32 in text.chars() {
+        if is_whitespace(c) {
+            if in_word && word_has_letter {
+                words += 1
+                if words >= 4 { return true }
+            }
+            in_word = false
+            word_has_letter = false
+        } else {
+            in_word = true
+            if is_letter(c) { word_has_letter = true }
+        }
+    }
+    if in_word && word_has_letter {
+        words += 1
+        if words >= 4 { return true }
+    }
+    false
+}
+
+/// Normalized and lowercased, the form keyword search compares.
+pub fn folded(text: str) -> str { std.text.lower(normalized(text)) }
+
+/// One line from `text` around the first of `terms` it has, terms marked as SQLite's
+/// snippet() marks them: the excerpt of a keyword match. None when no term is in it.
+pub fn snippet(text: str, terms: [str], words: u64 = 12) -> Option<str> {
+    let hay = folded(text)
+    let first: i64 = -1
+    for term in terms {
+        let needle = folded(term)
+        if needle.len == 0 { continue }
+        let at = find_bytes(hay, needle, 0)
+        if at >= 0 {
+            if first < 0 || at < first { first = at }
+        }
+    }
+    if first < 0 { return .None }
+    let hit = first.to_u64()
+    // Start a few words before the match (words / 3 bounded by 4), then take ~`words` words.
+    let before_target = words / 3
+    let mut_start = hit
+    let before: u64 = 0
+    while mut_start > 0 && before < before_target {
+        mut_start -= 1
+        if is_space_byte(hay.byte(mut_start)) {
+            if mut_start + 1 < hit && !is_space_byte(hay.byte(mut_start + 1)) { before += 1 }
+        }
+    }
+    if mut_start > 0 || (mut_start == 0 && hay.len > 0 && is_space_byte(hay.byte(0)) && hit > 0) {
+        mut_start += 1
+    }
+    let mut_end = hit
+    let after: u64 = 0
+    let want: u64 = if words > before { words - before } else { 1 }
+    while mut_end < hay.len && after < want {
+        if is_space_byte(hay.byte(mut_end)) { after += 1 }
+        mut_end += 1
+    }
+    let out: str = ""
+    if mut_start > 0 { out.push("…") }
+    out.push(hay[mut_start..mut_end].clone())
+    if mut_end < hay.len { out.push("…") }
+    .Some(out)
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// Byte offset of `needle` in `hay` at or after `from`, or -1.
+pub fn find_bytes(hay: str, needle: str, from: u64) -> i64 {
+    if needle.len == 0 || needle.len > hay.len { return -1 }
+    let mut_i = from
+    while mut_i + needle.len <= hay.len {
+        if std.text.matches_at(hay, mut_i, needle) { return mut_i.to_i64() }
+        mut_i += 1
+    }
+    -1
+}
+
+test "normalized cleans invisible format characters and Arabic alef" {
+    assert normalized("a\u{200B}b") == "a b"
+    assert normalized("a\u{200D}b\u{FEFF}c") == "abc"
+    let fox = normalized("كلأـَ")
+    assert fox == "كلا"
+}
+
+test "has_words and has_prose follow DigUp's thresholds" {
+    assert has_words("hello world")
+    assert !has_words("12345 67890 111")
+    assert has_prose("one two three four")
+    assert !has_prose("one two three")
+    assert !has_prose("1234 5678 9012 3456")
+    let bengali = "\u{0995}\u{09C1}\u{09AE}\u{09BF}\u{09B0} \u{09A4}\u{09BE}\u{09B0}\u{09BE} \u{098F}\u{0995}\u{099F}\u{09BF} \u{09B8}\u{09C1}\u{09A8}\u{09CD}\u{09A6}\u{09B0}"
+    assert has_words(bengali)
+}
+
+test "snippet marks nothing but finds the first term inside text" {
+    let text = "the quick brown fox jumps over the lazy dog"
+    let s = snippet(text, ["fox"], 6)
+    assert s is .Some(v) && v.contains("fox")
+    assert snippet(text, ["walrus"], 6) is .None
+}
+
+test "inflects detects Indic and Arabic scripts" {
+    assert inflects("\u{0995}\u{09C1}\u{09AE}")
+    assert inflects("\u{0645}\u{062F}\u{0631}\u{0633}")
+    assert !inflects("school")
+}

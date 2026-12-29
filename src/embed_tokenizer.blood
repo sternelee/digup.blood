@@ -1,0 +1,186 @@
+/// gemma4 BPE tokenizer for EmbeddingGemma 2: spaces become U+2581, text is split on
+/// newlines only, then adjacent UTF-8 characters merge by the lowest rank from the
+/// GGUF merges map; unknown pieces fall back to <0xXX> byte tokens. A port of
+/// llama.cpp's llm_tokenizer_bpe_session (pre_type GEMMA4).
+namespace digup
+
+pub fn escape_spaces(text: str) -> str {
+    let out: str = ""
+    for c: u32 in text.chars() {
+        if c == 0x20 { std.text.push_scalar(mut out, 0x2581) } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+priv fn utf8_step_len(b: u8) -> u64 {
+    if b < 128u8 { return 1 }
+    if b >= 192u8 && b <= 223u8 { return 2 }
+    if b >= 224u8 && b <= 239u8 { return 3 }
+    if b >= 240u8 && b <= 244u8 { return 4 }
+    1
+}
+
+@derive(Copy)
+priv struct Bigram { pub rank: u32, pub left: i64, pub right: i64, pub llen: u64, pub rlen: u64 }
+
+priv fn bg_less(a: Bigram, b: Bigram) -> bool {
+    if a.rank != b.rank { return a.rank < b.rank }
+    a.left < b.left
+}
+
+priv fn heap_push(mut h: buf<Bigram>, move x: Bigram) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if bg_less(h.get(i), h.get(p)) {
+            h.swap(i, p)
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut h: buf<Bigram>) -> Bigram {
+    let top = h.get(0)
+    let last = h.pop()
+    if h.len() > 0 {
+        h.set(0, last)
+        let i: u64 = 0
+        let n = h.len()
+        while true {
+            let l = 2 * i + 1
+            let r = 2 * i + 2
+            let smallest = i
+            if l < n && bg_less(h.get(l), h.get(smallest)) { smallest = l }
+            if r < n && bg_less(h.get(r), h.get(smallest)) { smallest = r }
+            if smallest == i { break }
+            h.swap(i, smallest)
+            i = smallest
+        }
+    }
+    top
+}
+
+priv fn push_bigram(mut heap: buf<Bigram>, g: Gguf, piece: str, left: i64, right: i64, starts: buf<u64>, lens: buf<u64>) {
+    if left < 0 || right < 0 { return }
+    let lu = left.to_u64()
+    let ru = right.to_u64()
+    let ll = lens.get(lu)
+    let rl = lens.get(ru)
+    if ll == 0 || rl == 0 { return }
+    let sl = starts.get(lu)
+    let sr = starts.get(ru)
+    let a = piece[sl..(sl + ll)].clone()
+    let b = piece[sr..(sr + rl)].clone()
+    let key = "${a} ${b}"
+    if g.merges.lookup_str(key) is .Some(rank) {
+        heap_push(mut heap, Bigram { rank, left, right, llen: ll, rlen: rl })
+    }
+}
+
+priv fn is_all_newlines(piece: str) -> bool {
+    if piece.len == 0 { return false }
+    let i: u64 = 0
+    while i < piece.len {
+        if piece.byte(i) != 10u8 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tokenize_piece(g: Gguf, piece: str, mut out: Vec<u32>) {
+    let n = piece.len
+    if n == 0 { return }
+    if is_all_newlines(piece) {
+        if g.token_to_id.lookup_str(piece) is .Some(id) {
+            out.push(id)
+            return
+        }
+    }
+    let starts: buf<u64> = std.buf.new()
+    let lens: buf<u64> = std.buf.new()
+    let prev: buf<i64> = std.buf.new()
+    let next: buf<i64> = std.buf.new()
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < n {
+        let l = utf8_step_len(piece.byte(at))
+        let step = if at + l > n { n - at } else { l }
+        starts.push(at)
+        lens.push(step)
+        prev.push(if count == 0 { -1 } else { count.to_i64() - 1 })
+        next.push(if at + step >= n { -1 } else { count.to_i64() + 1 })
+        at += step
+        count += 1
+    }
+    let heap: buf<Bigram> = std.buf.new()
+    let i: u64 = 1
+    while i < count {
+        push_bigram(mut heap, g, piece, (i - 1).to_i64(), i.to_i64(), starts, lens)
+        i += 1
+    }
+    while heap.len() > 0 {
+        let bg = heap_pop(mut heap)
+        let lu = bg.left.to_u64()
+        let ru = bg.right.to_u64()
+        if lens.get(lu) != bg.llen || lens.get(ru) != bg.rlen { continue }
+        // Merge right into left.
+        lens.set(lu, bg.llen + bg.rlen)
+        lens.set(ru, 0)
+        let nr = next.get(ru)
+        next.set(lu, nr)
+        if nr >= 0 { prev.set(nr.to_u64(), bg.left) }
+        let pl = prev.get(lu)
+        push_bigram(mut heap, g, piece, pl, bg.left, starts, lens)
+        push_bigram(mut heap, g, piece, bg.left, nr, starts, lens)
+    }
+    let si: u64 = 0
+    while si < count {
+        let len = lens.get(si)
+        if len > 0 {
+            let st = starts.get(si)
+            let text = piece[st..(st + len)].clone()
+            if g.token_to_id.lookup_str(text) is .Some(id) {
+                out.push(id)
+            } else {
+                let bi: u64 = 0
+                while bi < text.len {
+                    let bid = g.byte_ids[text.byte(bi).to_u64()]
+                    if bid != NO_BYTE { out.push(bid) }
+                    bi += 1
+                }
+            }
+        }
+        si += 1
+    }
+}
+
+/// Tokenizes text the way llama_tokenize(add_special=true, parse_special=true) does:
+/// BOS first, then pieces split at newline runs, then EOS.
+pub fn tokenize_text(g: Gguf, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if g.add_bos { out.push(g.bos_id) }
+    let esc = escape_spaces(text)
+    let n = esc.len
+    let at: u64 = 0
+    while at < n {
+        let nl = esc.byte(at) == 10u8
+        let start = at
+        if nl {
+            while at < n && esc.byte(at) == 10u8 { at += 1 }
+        } else {
+            while at < n && esc.byte(at) != 10u8 { at += 1 }
+        }
+        let piece = esc[start..at].clone()
+        tokenize_piece(g, piece, mut out)
+    }
+    if g.add_eos { out.push(g.eos_id) }
+    out
+}
+
+test "escape_spaces maps space to the sentencepiece marker" {
+    let s = escape_spaces("a b")
+    assert s.len == 5 && s.byte(0) == 97u8 && s.byte(1) == 0xe2u8 && s.byte(2) == 0x96u8 && s.byte(3) == 0x81u8 && s.byte(4) == 98u8
+}

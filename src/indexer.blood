@@ -1,0 +1,60 @@
+/// Indexing: crawl, extract text, chunk, and write the store. Text documents and code first;
+/// other file kinds are recorded as pending until their extractors are ported.
+namespace digup
+
+@derive(Copy)
+pub struct IndexStats {
+    pub scanned: u64 = 0,
+    pub indexed: u64 = 0,
+    pub skipped: u64 = 0,
+    pub pending: u64 = 0,
+    pub chunks: u64 = 0,
+}
+
+pub fn index_roots(mut db: bsqlite.Database, roots: [str], options: IndexOptions, home: str) -> IndexStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stats = IndexStats {}
+    let report = crawl(roots, options, home)
+    stats.scanned = report.candidates.len()
+    let fp = get_meta(mut db, "fingerprint")?
+    if fp is .None {
+        set_meta(mut db, "fingerprint", options.fingerprint())?
+    }
+    let vs = get_meta(mut db, "vector_source")?
+    if vs is .None {
+        set_meta(mut db, "vector_source", "blood-text-only v0")?
+    }
+    for c in report.candidates {
+        let textable = options.code || c.kind == .Doc
+        if !textable {
+            let fid = upsert_file(mut db, c, "pending", .Some("extractor not yet ported"))?
+            let _ = clear_segments(mut db, fid)?
+            stats.pending += 1
+            continue
+        }
+        match extract_text(c.path, options.code) {
+            .Err(why) => {
+                let fid = upsert_file(mut db, c, "skipped", .Some(why))?
+                let _ = clear_segments(mut db, fid)?
+                stats.skipped += 1
+            },
+            .Ok(text) => {
+                let fid = upsert_file(mut db, c, "done", .None)?
+                let _ = clear_segments(mut db, fid)?
+                let name = base_name(c.path)
+                let name_body = normalized(name)
+                let _ = insert_segment(mut db, fid, .Name, .None, .None, .None, .Some(name), name_body, name_body)?
+                let size = if options.code { options.code_stretch } else { 1800 }
+                let parts = chunks(text, size, 200, options.max_chunks)
+                let seg_kind: SegmentKind = if options.code { SegmentKind.Lines } else { SegmentKind.Chunk }
+                for part in parts {
+                    let body = normalized(part)
+                    let ex = excerpt(part)
+                    let _ = insert_segment(mut db, fid, seg_kind, .None, .None, .None, .Some(ex), name_body, body)?
+                    stats.chunks += 1
+                }
+                stats.indexed += 1
+            },
+        }
+    }
+    stats
+}

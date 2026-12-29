@@ -1,0 +1,352 @@
+/// Folder walk that applies DigUp's Rules. Port of DigUpKit/Crawler.swift (metadata only).
+namespace digup
+
+pub struct Candidate {
+    pub path: str,
+    pub kind: FileKind,
+    pub size: u64,
+    pub mtime: f64,
+    pub inode: u64,
+    pub device: u64,
+}
+
+pub struct Count {
+    pub name: str,
+    pub count: u64,
+}
+
+pub struct CrawlReport {
+    pub candidates: Vec<Candidate>,
+    pub skipped: Vec<Count>,
+    pub skipped_folders: Vec<Count>,
+    pub datasets: Vec<Count>,
+}
+
+priv const PACKAGE_EXTENSIONS: [str; 19] = [
+    "app", "framework", "bundle", "plugin", "appex", "xpc", "kext", "xcodeproj", "xcworkspace", "playground",
+    "photoslibrary", "musiclibrary", "tvlibrary", "imovielibrary", "fcpbundle", "logicx", "band", "pkg", "dmg",
+]
+
+priv const CAMERA_PREFIXES: [str; 10] = [
+    "img", "dsc", "pxl", "mvimg", "vid", "gopr", "dji", "photo", "whatsapp", "screenshot",
+]
+
+priv const DATASET_MINIMUM: u64 = 300
+
+pub fn bump(mut counts: Vec<Count>, name: str) {
+    let mut_i: u64 = 0
+    while mut_i < counts.len() {
+        if counts[mut_i].name == name {
+            counts[mut_i].count += 1
+            return
+        }
+        mut_i += 1
+    }
+    counts.push(Count { name: name.clone(), count: 1 })
+}
+
+pub fn count_of(counts: [Count], name: str) -> u64 {
+    for c in counts { if c.name == name { return c.count } }
+    0
+}
+
+priv fn vec_has(xs: [str], x: str) -> bool {
+    for s in xs { if s == x { return true } }
+    false
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_sep(b: u8) -> bool { b == 45u8 || b == 46u8 || b == 95u8 || b == 32u8 }
+priv fn is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// True when a stem starts with a date like a phone camera writes it (20261021_143022).
+pub fn starts_with_date(name: str) -> bool {
+    let n = name.len
+    if n < 8 { return false }
+    let y0 = name.byte(0)
+    let y1 = name.byte(1)
+    let y2 = name.byte(2)
+    let y3 = name.byte(3)
+    if !(is_ascii_digit(y0) && is_ascii_digit(y1) && is_ascii_digit(y2) && is_ascii_digit(y3)) { return false }
+    if y0 != 49u8 && y0 != 50u8 { return false }
+    if y1 != 57u8 && y1 != 48u8 { return false }
+    let mut_i: u64 = 4
+    if mut_i < n && is_sep(name.byte(mut_i)) { mut_i += 1 }
+    if mut_i + 2 > n || !is_ascii_digit(name.byte(mut_i)) || !is_ascii_digit(name.byte(mut_i + 1)) { return false }
+    let m0 = name.byte(mut_i).to_u64() - 48
+    let m1 = name.byte(mut_i + 1).to_u64() - 48
+    let mut_i2 = mut_i + 2
+    if m0 == 0 && m1 == 0 { return false }
+    if m0 > 1 || (m0 == 1 && m1 > 2) { return false }
+    if mut_i2 < n && is_sep(name.byte(mut_i2)) { mut_i2 += 1 }
+    if mut_i2 + 2 > n || !is_ascii_digit(name.byte(mut_i2)) || !is_ascii_digit(name.byte(mut_i2 + 1)) { return false }
+    let d0 = name.byte(mut_i2).to_u64() - 48
+    let d1 = name.byte(mut_i2 + 1).to_u64() - 48
+    if d0 == 0 && d1 == 0 { return false }
+    if d0 > 3 || (d0 == 3 && d1 > 1) { return false }
+    let after = mut_i2 + 2
+    if after == n { return true }
+    let b = name.byte(after)
+    b == 45u8 || b == 46u8 || b == 95u8 || b == 32u8 || b == 40u8
+}
+
+/// Machine-made names like "clip_000123" or "3f9a1c0e-...", but not camera names or dates.
+pub fn looks_machine_named(stem: str) -> bool {
+    let name = std.text.ascii_lower_str(stem)
+    for p in CAMERA_PREFIXES { if name.starts_with(p) { return false } }
+    if starts_with_date(name) { return false }
+    if hex_machine(name) { return true }
+    num_machine(name)
+}
+
+priv fn hex_machine(name: str) -> bool {
+    let n = name.len
+    let mut_i: u64 = 0
+    while mut_i < n && is_hex(name.byte(mut_i)) { mut_i += 1 }
+    if mut_i < 8 { return false }
+    while mut_i < n {
+        let sep = name.byte(mut_i)
+        if sep != 45u8 && sep != 95u8 { return false }
+        mut_i += 1
+        let run = mut_i
+        while mut_i < n && is_hex(name.byte(mut_i)) { mut_i += 1 }
+        if mut_i - run < 4 { return false }
+    }
+    true
+}
+
+priv fn num_machine(name: str) -> bool {
+    let n = name.len
+    let mut_i: u64 = 0
+    while mut_i < n && name.byte(mut_i) >= 97u8 && name.byte(mut_i) <= 122u8 { mut_i += 1 }
+    if mut_i > 16 { return false }
+    if mut_i < n && (name.byte(mut_i) == 45u8 || name.byte(mut_i) == 46u8 || name.byte(mut_i) == 95u8 || name.byte(mut_i) == 32u8) {
+        mut_i += 1
+    }
+    let digits_start = mut_i
+    while mut_i < n && is_ascii_digit(name.byte(mut_i)) { mut_i += 1 }
+    if mut_i - digits_start < 3 { return false }
+    while mut_i < n {
+        let sep = name.byte(mut_i)
+        if sep != 45u8 && sep != 46u8 && sep != 95u8 && sep != 32u8 { return false }
+        mut_i += 1
+        let run = mut_i
+        while mut_i < n && is_ascii_digit(name.byte(mut_i)) { mut_i += 1 }
+        if mut_i == run { return false }
+    }
+    true
+}
+
+/// Walks the chosen folders. Reads metadata only (plus CACHEDIR.TAG and project markers).
+pub fn crawl(roots: [str], options: IndexOptions, home: str) -> CrawlReport needs { std.sys.Fs } {
+    let report = CrawlReport { candidates: [], skipped: [], skipped_folders: [], datasets: [] }
+    let stack: Vec<str> = []
+    let root_paths: Vec<str> = []
+    for r in roots {
+        let cleaned = trim_slash(r)
+        stack.push(cleaned.clone())
+        root_paths.push(cleaned)
+    }
+    let project_roots: Vec<str> = []
+    let seen: Vec<str> = []
+    let found_root: Vec<PathRoot> = []
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? ""
+        if vec_has(seen.view_of(), dir) { continue }
+        seen.push(dir.clone())
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+        for e in entries {
+            if e.name.starts_with(".") { continue }
+            let full = join_path(dir, e.name)
+            if e.kind == .Dir {
+                let ext = extension_of(e.name)
+                if list_has(PACKAGE_EXTENSIONS, ext) {
+                    let reason = if ext == "photoslibrary" || ext == "photolibrary" { "Photos library" } else { "app or bundle" }
+                    bump(mut report.skipped_folders, reason)
+                    continue
+                }
+                if skip_reason_for_folder(full, home, options.excluded_folders.view_of()) is .Some(reason) {
+                    bump(mut report.skipped_folders, reason)
+                    continue
+                }
+                if is_cache_directory(full) {
+                    bump(mut report.skipped_folders, "cache folder")
+                    continue
+                }
+                if options.code {
+                    if code_skip_reason(full) is .Some(reason) {
+                        bump(mut report.skipped_folders, reason)
+                        continue
+                    }
+                } else if is_project_root(full) {
+                    project_roots.push(full.clone())
+                }
+                stack.push(full)
+                continue
+            }
+            if e.kind != .File {
+                bump(mut report.skipped, "link or special file")
+                continue
+            }
+            let cls = if options.code { classify_code(full, options) } else { classify(full, options) }
+            let kind: FileKind = match cls {
+                .Index(k) => k,
+                .Skip(why) => { bump(mut report.skipped, why); continue }
+                .Ignore => { bump(mut report.skipped, "other type"); continue }
+            }
+            let st: std.sys.Stat = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => { bump(mut report.skipped, "unreadable"); continue } }
+            if st.kind != .File {
+                bump(mut report.skipped, "link or special file")
+                continue
+            }
+            if options.code {
+                let ext = extension_of(full)
+                let limit = if ext == "ipynb" { options.max_notebook_bytes } else { options.max_code_bytes }
+                if st.len > limit {
+                    bump(mut report.skipped, "too big to be written by hand")
+                    continue
+                }
+            }
+            let mtime_s: f64 = st.modified.ns.to_f64() / 1_000_000_000.0
+            report.candidates.push(Candidate {
+                path: full.clone(),
+                kind,
+                size: st.len,
+                mtime: mtime_s,
+                inode: st.inode,
+                device: st.dev,
+            })
+            found_root.push(PathRoot { path: full, root: dir.clone() })
+        }
+    }
+    // Inside a code project only screenshots count (plus, in the code index, everything is 'code').
+    let kept: Vec<Candidate> = []
+    for c in move report.candidates {
+        let is_in_project = vec_has(project_roots.view_of(), parent_dir(c.path)) || is_in_project_folder(parent_dir(c.path), project_roots.view_of())
+        if !options.code && c.kind != .Screenshot && is_in_project {
+            bump(mut report.skipped, "inside a code project")
+        } else {
+            kept.push(c)
+        }
+    }
+    // Dataset folders: hundreds of machine-named media files in one folder.
+    let final: Vec<Candidate> = []
+    if !options.include_datasets && !options.code {
+        let groups: Vec<DatasetGroup> = []
+        for c in kept {
+            if c.kind != .Image && c.kind != .Audio && c.kind != .Video { continue }
+            let folder = parent_dir(c.path)
+            if vec_has(root_paths.view_of(), folder) { continue }
+            let machine = looks_machine_named(stem_of(c.path))
+            let idx = group_index(groups.view_of(), folder)
+            if idx >= 0 {
+                groups[idx.to_u64()].total += 1
+                if machine { groups[idx.to_u64()].machine += 1 }
+            } else {
+                groups.push(DatasetGroup { folder: folder.clone(), total: 1, machine: if machine { 1 } else { 0 } })
+            }
+        }
+        // Decide which folders are datasets, then drop their media files.
+        let dataset_folders: Vec<str> = []
+        for g in groups.view_of() {
+            if g.total >= DATASET_MINIMUM && g.machine * 10 >= g.total * 7 {
+                dataset_folders.push(g.folder.clone())
+                bump(mut report.datasets, g.folder)
+            }
+        }
+        for c in move kept {
+            let folder = parent_dir(c.path)
+            if (c.kind == .Image || c.kind == .Audio || c.kind == .Video) && vec_has(dataset_folders.view_of(), folder) {
+                bump(mut report.skipped, "dataset")
+            } else {
+                final.push(c)
+            }
+        }
+    } else {
+        for c in move kept { final.push(c) }
+    }
+    report.candidates = final
+    report
+}
+
+pub struct PathRoot { pub path: str, pub root: str }
+pub struct DatasetGroup { pub folder: str, pub total: u64, pub machine: u64 }
+
+priv fn group_index(groups: [DatasetGroup], folder: str) -> i64 {
+    let mut_i: u64 = 0
+    while mut_i < groups.len() {
+        if groups[mut_i].folder == folder { return mut_i.to_i64() }
+        mut_i += 1
+    }
+    -1
+}
+
+/// True when `folder` is the same as, or inside, one of `roots`.
+pub fn is_in_project_folder(folder: str, roots: [str]) -> bool {
+    for r in roots {
+        if folder == r || folder.starts_with("${r}/") { return true }
+    }
+    false
+}
+
+pub fn trim_slash(path: str) -> str {
+    let n = path.len
+    let mut_end = n
+    while mut_end > 1 && path.byte(mut_end - 1) == 47u8 { mut_end -= 1 }
+    path[0..mut_end].clone()
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.len == 0 { return name.clone() }
+    if dir.byte(dir.len - 1) == 47u8 { return "${dir}${name}" }
+    "${dir}/${name}"
+}
+
+test "looks_machine_named matches DigUp's examples" {
+    assert looks_machine_named("clip_000123")
+    assert looks_machine_named("frame-0042")
+    assert looks_machine_named("3f9a1c0e-52ab-77cd")
+    assert !looks_machine_named("IMG_1234")
+    assert !looks_machine_named("20261021_143022")
+    assert !looks_machine_named("2026-10-21 14.30.22")
+    assert starts_with_date("20261021_143022")
+    assert !starts_with_date("clip_000123")
+}
+
+test "crawl filters files and skips developer folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/root")?
+        std.sys.Fs.create_dir("/root/photos")?
+        std.sys.Fs.create_dir("/root/node_modules")?
+        std.sys.write_text("/root/photos/dog.png", "x")?
+        std.sys.write_text("/root/notes.pdf", "x")?
+        std.sys.write_text("/root/code.rs", "fn main() {}")?
+        std.sys.write_text("/root/node_modules/pkg.png", "x")?
+        std.sys.write_text("/root/.hidden.png", "x")?
+        let o = IndexOptions.new()
+        let rep = crawl(["/root"], o, "/home/me")
+        for c in rep.candidates { dbg(base_name(c.path)) }
+        assert rep.candidates.len() == 2
+        assert count_of(rep.skipped_folders, "developer folder") == 1
+        let names: Vec<str> = []
+        for c in rep.candidates { names.push(base_name(c.path)) }
+        if vec_has(names.view_of(), "dog.png") { assert true } else { assert false }
+        if vec_has(names.view_of(), "notes.pdf") { assert true } else { assert false }
+    }
+}
+
+test "crawl keeps only screenshots inside a code project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/root")?
+        std.sys.Fs.create_dir("/root/proj")?
+        std.sys.write_text("/root/proj/package.json", "{}")?
+        std.sys.write_text("/root/proj/dog.png", "x")?
+        std.sys.write_text("/root/proj/Screenshot 2026-10-01.png", "x")?
+        let rep = crawl(["/root"], IndexOptions.new(), "/home/me")
+        assert rep.candidates.len() == 1
+        assert base_name(rep.candidates[0].path) == "Screenshot 2026-10-01.png"
+        assert count_of(rep.skipped, "inside a code project") == 1
+    }
+}

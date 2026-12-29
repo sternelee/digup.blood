@@ -1,0 +1,379 @@
+/// Minimal GGUF v2/v3 reader for EmbeddingGemma 2 (text model): metadata, tensor table, and
+/// the gemma4 BPE tokenizer. Only what the embedding model needs.
+namespace digup
+
+pub struct TensorMeta {
+    pub d0: u64,
+    pub d1: u64,
+    pub ty: u32,
+    pub offset: u64,
+}
+
+pub struct Gguf {
+    pub bytes: Vec<u8>,
+    pub data_start: u64,
+    pub tensors: Vec<str>,
+    pub metas: Vec<TensorMeta>,
+    // config
+    pub n_layer: u32,
+    pub n_embd: u32,
+    pub n_ff: u32,
+    pub n_head: u32,
+    pub n_kv_heads: Vec<u32>,
+    pub swa_pattern: Vec<u32>,
+    pub n_swa: u32,
+    pub n_rot: u32,
+    pub n_rot_swa: u32,
+    pub head_k: u32,
+    pub head_k_swa: u32,
+    pub n_embd_out: u32,
+    pub n_embd_per_layer: u32,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub rope_base_swa: f32,
+    // tokenizer (gemma4 BPE)
+    pub vocab_size: u32,
+    pub bos_id: u32,
+    pub eos_id: u32,
+    pub add_bos: bool,
+    pub add_eos: bool,
+    pub token_to_id: Map<str, u32>,
+    pub merges: Map<str, u32>,
+    pub byte_ids: [u32; 256],
+}
+
+pub const NO_BYTE: u32 = 0xffff_ffff
+
+pub fn le_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+pub fn le_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+pub fn le_u64(b: [u8], at: u64) -> u64 {
+    le_u32(b, at).to_u64() | (le_u32(b, at + 4).to_u64() << 32)
+}
+pub fn le_f32(b: [u8], at: u64) -> f32 { std.f32.from_bits(le_u32(b, at)) }
+
+pub fn align_up(x: u64, a: u64) -> u64 {
+    let r = x % a
+    if r == 0 { x } else { x + (a - r) }
+}
+
+/// Reads a GGUF string (u64 length + UTF-8 bytes) starting at `at`, advancing it.
+pub fn read_str(b: [u8], mut at: u64) -> str fails { std.Malformed } {
+    let n = le_u64(b, at)
+    at += 8
+    let s: str = std.text.from_utf8_slice(b[at..(at + n)])?
+    at += n
+    s
+}
+
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = (h.to_u32() >> 15) & 1
+    let exp = (h.to_u32() >> 10) & 0x1f
+    let mant = h.to_u32() & 0x3ff
+    if exp == 0 {
+        let v = mant.to_f32() / 16777216.0
+        return if sign == 1 { -v } else { v }
+    }
+    if exp == 31 {
+        let bits = (sign << 31) | 0x7f80_0000u32 | (mant << 13)
+        return std.f32.from_bits(bits)
+    }
+    let bits = (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+    std.f32.from_bits(bits)
+}
+
+pub fn bf16_to_f32(h: u16) -> f32 {
+    std.f32.from_bits(h.to_u32() << 16)
+}
+
+pub fn hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_u32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_u32() }
+    0
+}
+
+priv fn skip_value(b: [u8], ty: u32, mut at: u64) -> u64 {
+    if ty == 8 {
+        let n = le_u64(b, at)
+        at += 8 + n
+    } else if ty == 9 {
+        let et = le_u32(b, at)
+        let n = le_u64(b, at + 4)
+        at += 12
+        if et == 8 {
+            let i: u64 = 0
+            while i < n {
+                let sl = le_u64(b, at)
+                at += 8 + sl
+                i += 1
+            }
+        } else {
+            let esz: u64 = match et {
+                0u32 => 1, 1u32 => 1, 2u32 => 2, 3u32 => 2, 4u32 => 4, 5u32 => 4, 6u32 => 4,
+                7u32 => 1, 10u32 => 8, 11u32 => 8, 12u32 => 8, _ => 8,
+            }
+            at += esz * n
+        }
+    } else {
+        let sz: u64 = match ty {
+            0u32 => 1, 1u32 => 1, 2u32 => 2, 3u32 => 2, 4u32 => 4, 5u32 => 4, 6u32 => 4,
+            7u32 => 1, 10u32 => 8, 11u32 => 8, 12u32 => 8, _ => 1,
+        }
+        at += sz
+    }
+    at
+}
+
+/// Parses the GGUF header, metadata, tensor table and tokenizer. Reads the whole file from
+/// `std.sys.Fs` (path given).
+pub fn load_gguf(path: str) -> Gguf needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let b: [u8] = bytes
+    if b.len < 24 { fail std.Malformed { at: 0 } }
+    if le_u32(b, 0) != 0x46554747u32 { fail std.Malformed { at: 0 } } // "GGUF"
+    let nt = le_u64(b, 8)
+    let nkv = le_u64(b, 16)
+    let mut_at: u64 = 24
+    let alignment: u64 = 32
+    let mut_align: u64 = 32
+    let mut_tokens: Vec<str> = []
+    let mut_token_types: Vec<i32> = []
+    let mut_token_to_id: Map<str, u32> = Map.new<str, u32>()
+    let mut_merges: Map<str, u32> = Map.new<str, u32>()
+    let mut_byte_ids: [u32; 256] = [NO_BYTE; 256]
+    let mut_bos: u32 = 2
+    let mut_eos: u32 = 1
+    let mut_add_bos = true
+    let mut_add_eos = true
+    let mut_n_layer: u32 = 0
+    let mut_n_embd: u32 = 0
+    let mut_n_ff: u32 = 0
+    let mut_n_head: u32 = 0
+    let mut_kv_heads: Vec<u32> = []
+    let mut_swa_pattern: Vec<u32> = []
+    let mut_n_swa: u32 = 0
+    let mut_n_rot: u32 = 0
+    let mut_n_rot_swa: u32 = 0
+    let mut_head_k: u32 = 0
+    let mut_head_k_swa: u32 = 0
+    let mut_n_embd_out: u32 = 0
+    let mut_n_embd_per_layer: u32 = 0
+    let mut_eps: f32 = 1e-6
+    let mut_rope_base: f32 = 10000.0
+    let mut_rope_base_swa: f32 = 10000.0
+    let mut_vocab_size: u32 = 0
+    let mut_kv_loop: u64 = 0
+    while mut_kv_loop < nkv {
+        let key = read_str(b, mut mut_at)?
+        let ty = le_u32(b, mut_at)
+        mut_at += 4
+        if key == "general.alignment" {
+            mut_align = le_u32(b, mut_at).to_u64()
+            mut_at += 4
+        } else if key == "gemma-embedding2.block_count" {
+            mut_n_layer = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.embedding_length" {
+            mut_n_embd = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.feed_forward_length" {
+            mut_n_ff = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.attention.head_count" {
+            mut_n_head = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.rope.freq_base" {
+            mut_rope_base = le_f32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.rope.freq_base_swa" {
+            mut_rope_base_swa = le_f32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.attention.layer_norm_rms_epsilon" {
+            mut_eps = le_f32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.attention.sliding_window" {
+            mut_n_swa = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.attention.key_length" {
+            mut_head_k = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.attention.key_length_swa" {
+            mut_head_k_swa = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.rope.dimension_count" {
+            mut_n_rot = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.rope.dimension_count_swa" {
+            mut_n_rot_swa = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.embedding_length_out" {
+            mut_n_embd_out = le_u32(b, mut_at); mut_at += 4
+        } else if key == "gemma-embedding2.embedding_length_per_layer_input" {
+            mut_n_embd_per_layer = le_u32(b, mut_at); mut_at += 4
+        } else if key == "tokenizer.ggml.bos_token_id" {
+            mut_bos = le_u32(b, mut_at); mut_at += 4
+        } else if key == "tokenizer.ggml.eos_token_id" {
+            mut_eos = le_u32(b, mut_at); mut_at += 4
+        } else if key == "tokenizer.ggml.add_bos_token" {
+            mut_add_bos = b[mut_at] != 0u8; mut_at += 1
+        } else if key == "tokenizer.ggml.add_eos_token" {
+            mut_add_eos = b[mut_at] != 0u8; mut_at += 1
+        } else if key == "tokenizer.ggml.tokens" {
+            let et = le_u32(b, mut_at)
+            let n = le_u64(b, mut_at + 4)
+            mut_at += 12
+            mut_vocab_size = n.to_u32()
+            let i: u64 = 0
+            while i < n {
+                let s = read_str(b, mut mut_at)?
+                mut_tokens.push(s)
+                i += 1
+            }
+        } else if key == "tokenizer.ggml.token_type" {
+            let et = le_u32(b, mut_at)
+            let n = le_u64(b, mut_at + 4)
+            mut_at += 12
+            let i: u64 = 0
+            while i < n {
+                if et == 4u32 { mut_token_types.push(le_u32(b, mut_at).to_i32()) }
+                else if et == 5u32 { mut_token_types.push(le_u32(b, mut_at).to_i32()) }
+                else if et == 2u32 { mut_token_types.push(le_u16(b, mut_at).to_i32()) }
+                else if et == 3u32 { mut_token_types.push(le_u16(b, mut_at).to_i32()) }
+                else if et == 0u32 || et == 1u32 { mut_token_types.push(b[mut_at].to_i32()) }
+                else { mut_token_types.push(0i32) }
+                mut_at += 4
+                i += 1
+            }
+        } else if key == "tokenizer.ggml.merges" {
+            let et = le_u32(b, mut_at)
+            let n = le_u64(b, mut_at + 4)
+            mut_at += 12
+            let i: u64 = 0
+            while i < n {
+                let s = read_str(b, mut mut_at)?
+                mut_merges.insert(move s, i.to_u32())
+                i += 1
+            }
+        } else if key == "gemma-embedding2.attention.head_count_kv" || key == "gemma-embedding2.attention.sliding_window_pattern" {
+            let et = le_u32(b, mut_at)
+            let n = le_u64(b, mut_at + 4)
+            mut_at += 12
+            let stride: u64 = 4
+            if et == 0u32 || et == 1u32 || et == 7u32 { stride = 1 }
+            else if et == 2u32 || et == 3u32 { stride = 2 }
+            else if et == 10u32 || et == 11u32 { stride = 8 }
+            let i: u64 = 0
+            while i < n {
+                let v: u32 = if et == 4u32 { le_u32(b, mut_at) }
+                    else if et == 5u32 { le_u32(b, mut_at) }
+                    else if et == 10u32 { le_u64(b, mut_at).to_u32() }
+                    else if et == 11u32 { le_u64(b, mut_at).to_u32() }
+                    else if et == 7u32 || et == 0u32 || et == 1u32 { if b[mut_at] != 0u8 { 1u32 } else { 0u32 } }
+                    else { le_u16(b, mut_at).to_u32() }
+                if key == "gemma-embedding2.attention.head_count_kv" { mut_kv_heads.push(v) }
+                else { mut_swa_pattern.push(v) }
+                mut_at += stride
+                i += 1
+            }
+        } else if key == "gemma-embedding2.attention.causal" {
+            mut_at += 1
+        } else {
+            mut_at = skip_value(b, ty, mut mut_at)
+        }
+        mut_kv_loop += 1
+    }
+    // Tensor table.
+    let mut_tensors: Vec<str> = []
+    let mut_metas: Vec<TensorMeta> = []
+    let mut_ti: u64 = 0
+    while mut_ti < nt {
+        let name = read_str(b, mut mut_at)?
+        let nd = le_u32(b, mut_at)
+        mut_at += 4
+        let mut_d0: u64 = 0
+        let mut_d1: u64 = 0
+        let k: u32 = 0
+        while k < nd {
+            let d = le_u64(b, mut_at)
+            mut_at += 8
+            if k == 0 { mut_d0 = d } else if k == 1 { mut_d1 = d }
+            k += 1
+        }
+        let ty = le_u32(b, mut_at)
+        mut_at += 4
+        let off = le_u64(b, mut_at)
+        mut_at += 8
+        mut_tensors.push(name)
+        mut_metas.push(TensorMeta { d0: mut_d0, d1: mut_d1, ty, offset: off })
+        mut_ti += 1
+    }
+    let data_start = align_up(mut_at, mut_align)
+    // Build the token map (later duplicates win, as llama.cpp does).
+    let ti: u64 = 0
+    for tok in move mut_tokens {
+        if tok.len == 6 && tok.starts_with("<0x") && tok.byte(5) == 62u8 && ti < mut_token_types.len() {
+            if mut_token_types[ti] == 6i32 {
+                let hv = (hex_digit(tok.byte(3)) << 4) | hex_digit(tok.byte(4))
+                if hv < 256u32 { mut_byte_ids[hv.to_u64()] = ti.to_u32() }
+            }
+        }
+        mut_token_to_id.insert(move tok, ti.to_u32())
+        ti += 1
+    }
+    Gguf {
+        bytes,
+        data_start,
+        tensors: mut_tensors,
+        metas: mut_metas,
+        n_layer: mut_n_layer,
+        n_embd: mut_n_embd,
+        n_ff: mut_n_ff,
+        n_head: mut_n_head,
+        n_kv_heads: mut_kv_heads,
+        swa_pattern: mut_swa_pattern,
+        n_swa: mut_n_swa,
+        n_rot: mut_n_rot,
+        n_rot_swa: mut_n_rot_swa,
+        head_k: mut_head_k,
+        head_k_swa: mut_head_k_swa,
+        n_embd_out: mut_n_embd_out,
+        n_embd_per_layer: mut_n_embd_per_layer,
+        eps: mut_eps,
+        rope_base: mut_rope_base,
+        rope_base_swa: mut_rope_base_swa,
+        vocab_size: mut_vocab_size,
+        bos_id: mut_bos,
+        eos_id: mut_eos,
+        add_bos: mut_add_bos,
+        add_eos: mut_add_eos,
+        token_to_id: mut_token_to_id,
+        merges: mut_merges,
+        byte_ids: mut_byte_ids,
+    }
+}
+
+/// Byte offset of a tensor's first weight inside the GGUF data.
+pub fn tensor_offset(g: Gguf, name: str) -> u64 {
+    let i: u64 = 0
+    while i < g.tensors.len() {
+        if g.tensors[i] == name {
+            return g.data_start + g.metas[i].offset
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn tensor_meta(g: Gguf, name: str) -> TensorMeta {
+    let i: u64 = 0
+    while i < g.tensors.len() {
+        if g.tensors[i] == name { return g.metas[i] }
+        i += 1
+    }
+    TensorMeta { d0: 0, d1: 0, ty: 0, offset: 0 }
+}
+
+test "f16_to_f32 basic values" {
+    assert f16_to_f32(0x3c00u16) == 1.0f32
+    assert f16_to_f32(0xc000u16) == -2.0f32
+    assert f16_to_f32(0x0000u16) == 0.0f32
+    let x = f16_to_f32(0x3555u16)
+    assert x > 0.333f32 && x < 0.334f32
+}
+
+test "bf16_to_f32 basic values" {
+    assert bf16_to_f32(0x3f80u16) == 1.0f32
+    assert bf16_to_f32(0x4000u16) == 2.0f32
+}

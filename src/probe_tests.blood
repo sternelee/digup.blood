@@ -1,0 +1,21 @@
+namespace digup
+
+priv fn try_exec(mut db: bsqlite.Database, sql: str, label: str) needs { std.sys.Fs } {
+    let r = try db.exec(sql)
+    match r {
+        .Ok(_) => { let _ = dbg("ok ${label}") }
+        .Err(e) => { let _ = dbg("ERR ${label}: ${e}") }
+    }
+}
+
+test "probe schema" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        try_exec(mut db, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)", "meta")
+        try_exec(mut db, "CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, inode INTEGER NOT NULL, device INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', detail TEXT, info TEXT, indexed_at REAL)", "files")
+        try_exec(mut db, "CREATE VIRTUAL TABLE fts USING fts5(name, body, original UNINDEXED, tokenize = 'porter unicode61 remove_diacritics 2')", "fts")
+        try_exec(mut db, "PRAGMA user_version = 5", "pragma")
+        try_exec(mut db, "INSERT INTO meta(key, value) VALUES('a', 'b')", "insert")
+    }
+}

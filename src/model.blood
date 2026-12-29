@@ -1,0 +1,204 @@
+/// Core data model shared by the crawler, extractors, indexer and searcher.
+/// A direct port of DigUpKit/Model.swift.
+namespace digup
+
+/// What a file is, for indexing and for grouping results.
+@derive(Copy, Eq)
+pub enum FileKind { Screenshot, Image, Pdf, Doc, Audio, Video, Code }
+
+pub fn FileKind.as_str(k: FileKind) -> str {
+    match k {
+        .Screenshot => "screenshot",
+        .Image => "image",
+        .Pdf => "pdf",
+        .Doc => "doc",
+        .Audio => "audio",
+        .Video => "video",
+        .Code => "code",
+    }
+}
+
+pub fn FileKind.from_str(s: str) -> Option<FileKind> {
+    match s {
+        "screenshot" => .Some(.Screenshot),
+        "image" => .Some(.Image),
+        "pdf" => .Some(.Pdf),
+        "doc" => .Some(.Doc),
+        "audio" => .Some(.Audio),
+        "video" => .Some(.Video),
+        "code" => .Some(.Code),
+        _ => .None,
+    }
+}
+
+/// The order of the first indexing pass: what people look for most comes first.
+pub fn FileKind.index_order(k: FileKind) -> u8 {
+    match k {
+        .Screenshot => 0,
+        .Image => 1,
+        .Pdf => 2,
+        .Doc => 3,
+        .Audio => 4,
+        .Video => 5,
+        .Code => 6,
+    }
+}
+
+/// One searchable piece of a file.
+@derive(Copy, Eq)
+pub enum SegmentKind { Name, Image, Ocr, Page, PageImage, Chunk, Audio, Frame, Lines, Cells }
+
+pub fn SegmentKind.as_str(k: SegmentKind) -> str {
+    match k {
+        .Name => "name",
+        .Image => "image",
+        .Ocr => "ocr",
+        .Page => "page",
+        .PageImage => "page_image",
+        .Chunk => "chunk",
+        .Audio => "audio",
+        .Frame => "frame",
+        .Lines => "lines",
+        .Cells => "cells",
+    }
+}
+
+pub fn SegmentKind.from_str(s: str) -> Option<SegmentKind> {
+    match s {
+        "name" => .Some(.Name),
+        "image" => .Some(.Image),
+        "ocr" => .Some(.Ocr),
+        "page" => .Some(.Page),
+        "page_image" => .Some(.PageImage),
+        "chunk" => .Some(.Chunk),
+        "audio" => .Some(.Audio),
+        "frame" => .Some(.Frame),
+        "lines" => .Some(.Lines),
+        "cells" => .Some(.Cells),
+        _ => .None,
+    }
+}
+
+/// What produced a segment's vector.
+@derive(Copy, Eq)
+pub enum Modality { None, Text, Image, Audio }
+
+pub fn Modality.as_str(m: Modality) -> str {
+    match m {
+        .None => "none",
+        .Text => "text",
+        .Image => "image",
+        .Audio => "audio",
+    }
+}
+
+/// Indexing settings. Anything that changes vectors is part of the fingerprint; an index
+/// never mixes settings. Defaults mirror DigUpKit/IndexOptions.
+pub struct IndexOptions {
+    /// This index is the code index: code folders' source files, docs and notebooks.
+    pub code: bool = false,
+    /// Characters a stretch of code holds at most (whole lines).
+    pub code_stretch: u64 = 1800,
+    pub max_code_bytes: u64 = 1_048_576,
+    pub max_notebook_bytes: u64 = 20_971_520,
+    pub include_datasets: bool = false,
+    pub min_image_side: u64 = 256,
+    pub big_pdf_pages: u64 = 50,
+    pub pdf_step: u64 = 30,
+    pub doc_step: u64 = 40,
+    pub max_pages: u64 = 5000,
+    pub max_chunks: u64 = 5000,
+    pub min_page_text: u64 = 200,
+    pub photo_budget: u64 = 140,
+    pub screenshot_budget: u64 = 280,
+    pub page_budget: u64 = 280,
+    pub frame_budget: u64 = 70,
+    pub frame_interval: f64 = 3.0,
+    pub audio_window: f64 = 30.0,
+    pub audio_hop: f64 = 25.0,
+    pub excluded_folders: Vec<str> = [],
+    pub excluded_extensions: Vec<str> = [],
+}
+
+pub fn IndexOptions.new() -> IndexOptions { IndexOptions {} }
+
+pub fn IndexOptions.fingerprint(o: IndexOptions) -> str {
+    if o.code { return "code1 lines${o.code_stretch}" }
+    "photo${o.photo_budget} shot${o.screenshot_budget} page${o.page_budget} frame${o.frame_budget}/${o.frame_interval}s audio${o.audio_window}/${o.audio_hop}s"
+}
+
+/// File extensions as people write them ("HEIC, .txt *.md") -> ["heic", "txt", "md"].
+pub fn extensions(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in text.split(",") {
+        for raw in word.split(" ") {
+            let w = raw.trim()
+            let cleaned = trim_ext_markers(w)
+            if cleaned.len > 0 {
+                out.push(std.text.ascii_lower_str(cleaned))
+            }
+        }
+    }
+    out
+}
+
+priv fn trim_ext_markers(w: str) -> str {
+    let mut_start: u64 = 0
+    while mut_start < w.len && (w.byte(mut_start) == 42u8 || w.byte(mut_start) == 46u8) {
+        mut_start += 1
+    }
+    w[mut_start..w.len].clone()
+}
+
+/// EmbeddingGemma 2's task prompts (model card). Media inputs take no prompt.
+pub fn query_prompt(text: str) -> str { "task: search result | query: ${text}" }
+
+/// The model card's prompt for finding code by what it does.
+pub fn code_query_prompt(text: str) -> str { "task: code retrieval | query: ${text}" }
+
+pub fn document_prompt(title: Option<str>, text: str) -> str {
+    let t: str = match title {
+        .Some(v) => if v.len > 0 { v } else { "none" },
+        .None => "none",
+    }
+    "title: $t | text: ${text}"
+}
+
+/// "code: retry with backoff": a search of the code index, and nothing else.
+pub const CODE_QUERY_PREFIX: str = "code:"
+
+/// What's typed after "code:" ("" for "code:" alone), or None for a search that isn't one of code.
+pub fn code_query_text(query: str) -> Option<str> {
+    let trimmed = query.trim()
+    if trimmed.len < CODE_QUERY_PREFIX.len { return .None }
+    let prefix: str = trimmed[0..CODE_QUERY_PREFIX.len].clone()
+    if std.text.ascii_lower_str(prefix) != CODE_QUERY_PREFIX { return .None }
+    .Some(trimmed[CODE_QUERY_PREFIX.len..trimmed.len].trim())
+}
+
+test "FileKind round-trips through its string" {
+    for k in [FileKind.Screenshot, .Image, .Pdf, .Doc, .Audio, .Video, .Code] {
+        let s = k.as_str()
+        assert FileKind.from_str(s) == .Some(k)
+    }
+}
+
+test "extensions parses comma and space lists like DigUp" {
+    let e = extensions("HEIC, .txt *.md")
+    assert e.len() == 3 && e[0] == "heic" && e[1] == "txt" && e[2] == "md"
+}
+
+test "prompts match DigUp's template" {
+    assert query_prompt("cat") == "task: search result | query: cat"
+    assert code_query_prompt("retry") == "task: code retrieval | query: retry"
+    assert document_prompt(.None, "hello") == "title: none | text: hello"
+    assert document_prompt(.Some(""), "hello") == "title: none | text: hello"
+    assert document_prompt(.Some("Notes"), "hello") == "title: Notes | text: hello"
+}
+
+test "code_query_text splits the code: prefix" {
+    assert code_query_text("  code: retry with backoff ") == .Some("retry with backoff")
+    assert code_query_text("code:") == .Some("")
+    assert code_query_text("coded") == .None
+    assert code_query_text("code") == .None
+}

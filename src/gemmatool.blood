@@ -1,0 +1,138 @@
+namespace gemmatool
+
+priv fn tool_usage() -> str {
+    "gemmatool tok <model.gguf> <text-file>\ngemmatool embed <model.gguf> <text-file>\ngemmatool check <model.gguf> <vectors.json> [name]\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let rc: u8 = try {
+        run()?
+    } catch {
+        _ => 1
+    }
+    rc
+}
+
+priv fn print_ids(mut out: str, ids: Vec<u32>) {
+    for id in ids.view_of() {
+        if out.len > 0 { out.push(",") }
+        std.text.push_u64(mut out, id.to_u64())
+    }
+    out.push("\n")
+}
+
+priv fn print_vec(mut out: str, v: Vec<f32>) {
+    let i: u64 = 0
+    while i < v.len() {
+        if i > 0 { out.push(",") }
+        out.push("${v[i].to_f64()}")
+        i += 1
+    }
+    out.push("\n")
+}
+
+priv fn find_ref_vector(json: str, name: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let needle = "\"${name}\":["
+    let at = digup.find_bytes(json, needle, 0)
+    if at < 0 { return out }
+    let at_u = at.to_u64() + needle.len
+    let n = json.len
+    while at_u < n {
+        let b = json.byte(at_u)
+        if b == 93u8 { break }
+        if b == 44u8 || b == 32u8 || b == 10u8 || b == 13u8 {
+            at_u += 1
+            continue
+        }
+        let start = at_u
+        while at_u < n && json.byte(at_u) != 44u8 && json.byte(at_u) != 93u8 { at_u += 1 }
+        let piece = json[start..at_u].clone().trim()
+        if piece.len > 0 {
+            let val: f64 = try { std.num.parse_f64(piece)? } catch { _ => 0.0f64 }
+            out.push(val.to_f32())
+        }
+    }
+    out
+}
+
+priv fn cosine(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    if a.len() != b.len() || a.len() == 0 { return 0.0f32 }
+    let s: f64 = 0.0
+    let i: u64 = 0
+    while i < a.len() {
+        s += a[i].to_f64() * b[i].to_f64()
+        i += 1
+    }
+    s.to_f32()
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let a = std.os.args()
+    if a.len() < 3 {
+        std.sys.Stdio.write_out(tool_usage())?
+        return 2
+    }
+    let cmd = a[0]
+    let g = digup.load_gguf(a[1])?
+    if cmd == "tok" {
+        let text = std.sys.Fs.read_text(a[2])?
+        let ids = digup.tokenize_text(g, text)
+        let out: str = ""
+        print_ids(mut out, ids)
+        std.sys.Stdio.write_out(out)?
+        return 0
+    }
+    if cmd == "embed" {
+        let text = std.sys.Fs.read_text(a[2])?
+        let v = digup.embed_text(g, text)
+        let out: str = ""
+        print_vec(mut out, v)
+        std.sys.Stdio.write_out(out)?
+        return 0
+    }
+    if cmd == "check" {
+        let json = std.sys.Fs.read_text(a[2])?
+        let only = if a.len() > 3 { a[3].clone() } else { "" }
+        let long_text: str = ""
+        let i: u64 = 1
+        while i <= 60 {
+            if i > 1 { long_text.push(" ") }
+            let room = i % 7 + 2
+            long_text.push("Note ${i}: the review moved to room ${room} because the projector in the main hall failed again, and the team agreed to send the slides the night before.")
+            i += 1
+        }
+        let names: Vec<str> = ["query", "query-bn", "query-ar", "document", "document-long"]
+        let texts: Vec<str> = [
+            digup.query_prompt("payment declined error"),
+            digup.query_prompt("ইলিশ মাছ রান্না"),
+            digup.query_prompt("متى تغلق المكتبة"),
+            digup.document_prompt(.Some("Tokyo itinerary"), "Flight to Tokyo Haneda on November 3. Then the train to Kamakura to see the Great Buddha, and back for dinner in Shibuya."),
+            digup.document_prompt(.None, long_text),
+        ]
+        let all_ok = true
+        let out: str = ""
+        let k: u64 = 0
+        while k < 5 {
+            let name = names[k].clone()
+            if only.len == 0 || only == name {
+                let started = std.perf.now_ns()
+                let v = digup.embed_text(g, texts[k])
+                let ms = (std.perf.now_ns() - started) / 1_000_000
+                let ref = find_ref_vector(json, name)
+                let c = cosine(v, ref)
+                let ok = c >= 0.999f32
+                if !ok { all_ok = false }
+                out.push("${name}: cosine ${c.to_f64()} (${ms} ms) ${if ok { "OK" } else { "FAIL" }}\n")
+                let _ = std.sys.Stdio.write_out(out.clone())?
+                out = ""
+            }
+            k += 1
+        }
+        if out.len > 0 { std.sys.Stdio.write_out(out)? }
+        if all_ok { return 0 }
+        return 1
+    }
+    std.sys.Stdio.write_out(tool_usage())?
+    2
+}

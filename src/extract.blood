@@ -1,0 +1,192 @@
+/// Text extraction, ported from DigUpKit/Extractors.swift (DocExtractor). Plain text and HTML
+/// now; PDF, Office, RTF and media readers come with their own extractor modules.
+namespace digup
+
+/// The raw text of a document or code file, or why it cannot be read yet.
+pub fn extract_text(path: str, code: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let ext = extension_of(path)
+    if code {
+        if ext == "ipynb" { return .Err("notebooks not yet supported") }
+        return read_plain(path)
+    }
+    if ext == "txt" || ext == "text" || ext == "md" || ext == "markdown" || ext == "typ" {
+        return read_plain(path)
+    }
+    if ext == "html" || ext == "htm" {
+        let raw = read_plain(path)?
+        return .Ok(strip_html(raw))
+    }
+    .Err("extractor not yet ported")
+}
+
+priv fn read_plain(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        let t: str = std.sys.Fs.read_text(path)?
+        .Ok(t)
+    } catch {
+        std.sys.IoError { .. } => .Err("unreadable"),
+        std.Malformed { .. } => .Err("not valid UTF-8"),
+    }
+}
+
+/// Good enough for search: drops scripts, styles, comments and head, turns block ends into
+/// line breaks, strips the remaining tags, and decodes common entities.
+pub fn strip_html(html: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n = html.len
+    while i < n {
+        let b = html.byte(i)
+        if b != 60u8 {  // '<'
+            let d = std.text.decode_char(html, i)
+            let c: u32 = d.c
+            std.text.push_scalar(mut out, c)
+            i += d.len
+            continue
+        }
+        // A tag or comment.
+        let close = find_byte(html, 62u8, i + 1)   // '>'
+        if close < 0 {
+            // Unterminated tag: drop it.
+            break
+        }
+        let tag_end = close.to_u64()
+        let inner = html[(i + 1)..tag_end].clone()
+        let lower = std.text.ascii_lower_str(inner.trim())
+        if lower.starts_with("script") || lower.starts_with("style") || lower.starts_with("head") {
+            let name = if lower.starts_with("script") { "script" } else if lower.starts_with("style") { "style" } else { "head" }
+            let close_tag = "</${name}"
+            let at = find_ignore_case(html, close_tag, tag_end + 1)
+            if at < 0 { break }
+            let after = find_byte(html, 62u8, at.to_u64() + 1)
+            if after < 0 { break }
+            i = after.to_u64() + 1
+            continue
+        }
+        if lower.starts_with("!--") {
+            // The first '>' closed the comment already.
+            i = tag_end + 1
+            continue
+        }
+        let is_block = lower.starts_with("/p") || lower.starts_with("/div") || lower.starts_with("/li")
+            || lower.starts_with("/h1") || lower.starts_with("/h2") || lower.starts_with("/h3")
+            || lower.starts_with("/h4") || lower.starts_with("/h5") || lower.starts_with("/h6")
+            || lower.starts_with("/tr") || lower.starts_with("/section") || lower.starts_with("/article")
+            || lower == "br" || lower.starts_with("br/") || lower.starts_with("br ")
+        if is_block { std.text.push_scalar(mut out, 0x0A) }
+        i = tag_end + 1
+    }
+    let decoded = decode_entities(out)
+    collapse_html_space(decoded)
+}
+
+priv fn find_byte(s: str, b: u8, from: u64) -> i64 {
+    let i = from
+    while i < s.len {
+        if s.byte(i) == b { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn byte_eq_ignore_case(a: u8, lower: u8) -> bool {
+    let x = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+    x == lower
+}
+
+/// Case-insensitive ASCII search for a lowercase needle; -1 when absent.
+pub fn find_ignore_case(s: str, needle: str, from: u64) -> i64 {
+    if needle.len == 0 || from + needle.len > s.len { return -1 }
+    let i = from
+    while i + needle.len <= s.len {
+        let hit = true
+        let j: u64 = 0
+        while j < needle.len {
+            if !byte_eq_ignore_case(s.byte(i + j), needle.byte(j)) {
+                hit = false
+                break
+            }
+            j += 1
+        }
+        if hit { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+pub fn decode_entities(text: str) -> str {
+    let out: str = text.clone()
+    out = replace_all(out, "&nbsp;", " ")
+    out = replace_all(out, "&amp;", "&")
+    out = replace_all(out, "&lt;", "<")
+    out = replace_all(out, "&gt;", ">")
+    out = replace_all(out, "&quot;", "\"")
+    out = replace_all(out, "&#39;", "'")
+    out = replace_all(out, "&apos;", "'")
+    out = replace_all(out, "&mdash;", "—")
+    out = replace_all(out, "&ndash;", "–")
+    out = replace_all(out, "&hellip;", "…")
+    out
+}
+
+priv fn replace_all(hay: str, needle: str, rep: str) -> str {
+    if needle.len == 0 || hay.len < needle.len { return hay.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while i < hay.len {
+        if i + needle.len <= hay.len && std.text.matches_at(hay, i, needle) {
+            out.push(rep)
+            i += needle.len
+        } else {
+            let d = std.text.decode_char(hay, i)
+            let c: u32 = d.c
+            std.text.push_scalar(mut out, c)
+            i += d.len
+        }
+    }
+    out
+}
+
+/// Collapses horizontal whitespace runs and trims each line, dropping blank-line runs > 2.
+priv fn collapse_html_space(text: str) -> str {
+    let out: str = ""
+    let pending_nl: u64 = 0
+    let pending_space: bool = false
+    let started: bool = false
+    for c: u32 in text.chars() {
+        if c == 0x0A {
+            if pending_space { pending_space = false }
+            if started && pending_nl < 2 {
+                std.text.push_scalar(mut out, 0x0A)
+                pending_nl += 1
+            }
+        } else if c == 0x20 || c == 0x09 || c == 0x0D || c == 0xA0 {
+            if started && pending_nl == 0 { pending_space = true }
+        } else {
+            if pending_space {
+                std.text.push_scalar(mut out, 0x20)
+                pending_space = false
+            }
+            pending_nl = 0
+            started = true
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.trim()
+}
+
+test "strip_html drops scripts, styles, comments and tags" {
+    let html = "<html><head><title>Hi</title></head><body><p>Hello <b>bold</b> &amp; <i>it</i></p><script>x=1</script><!-- c --><div>Line two<br>Line three</div></body></html>"
+    let text = strip_html(html)
+    assert text == "Hello bold & it\nLine two\nLine three"
+}
+
+test "extract_text reads a text file and refuses unknown types" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.md", "# title\nbody")?
+        let r = extract_text("/a.md", false)
+        assert r is .Ok(t) && t == "# title\nbody"
+        let u = extract_text("/a.xlsx", false)
+        assert u is .Err(_)
+    }
+}
