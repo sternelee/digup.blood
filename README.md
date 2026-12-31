@@ -51,14 +51,17 @@ Core engine CLI with text embeddings and hybrid search:
   phrase matching (snake_case / camelCase / dotted), `codeWordWeight` 1.0, and definition-line
   focus (definers, C-style definitions, declarations) shown as `lines A-B line N`.
   Notebooks (`.ipynb`) are read via a light JSON scan of code/markdown cell sources.
-- **Native GUI** (`digupui`): DigUp-style search panel on `pkg/ui` with its own window loop
-  (`Window`/`Scene`/`poll_window`/`route_event_with`/`step_host_with`/`present`). The
-  EmbeddingGemma 2 text model and its dequantized f32 cache are loaded once by a background
-  worker and stay resident in the window state (no per-search reload; ~70 ms/query in release
-  after load). A second background worker renders thumbnails — image/screenshot decode and
-  downscale, PDF page via `pdf_render_page`, video frame via `ffmpeg_video_frame` — uploaded
-  with `Window.upload_image` for 96 px result rows and a 768 px detail preview (cached by
-  kind/path/loc). Vendored `src/preview.blood` keeps the rendering pipeline UI-free.
+- **Native GUI** (`digupui`, built with the [zrowui](https://github.com/StringNick/zrowui)
+  framework, `zrowui_ui` 0.4.0): dark DigUp-style search panel written as a declarative
+  `Windows` app — heading, search field + Search button, kind filter chips, a scrollable
+  result list with thumbnails and kind badges, a preview/detail pane with Open / Reveal in
+  Finder, a footer with status + counts and an Info modal. Slow work runs beside the
+  interface on a `zrowui_lane` worker: the EmbeddingGemma 2 text model + dequantized f32 cache
+  are loaded once and stay resident in the worker for the life of the window (~70 ms/query in
+  release after load), and previews render there too through `src/preview.blood`
+  (images/screenshots downscale, PDF matched page, video frame at the matched second). The UI
+  thread uploads returned RGBA8 via `AppSession.upload_image_rgba` into `image_view` nodes for
+  128 px row thumbnails and a 768 px detail preview (cached by kind/path/loc).
 
 ### EmbeddingGemma 2 text model (ported, verified)
 
@@ -200,80 +203,81 @@ Not yet ported (large architectural work):
 2. CLI-side resident model/cache helper process (avoid reloading per CLI run) and Metal GPU
    kernels.
 
-## Native GUI (digupui / pkg/ui)
+## Native GUI (digupui / zrowui)
 
-`src/digupui.blood` is a native macOS desktop app built with `pkg/ui` and modelled on DigUp's
-search panel: a header with the DigUp wordmark and status, a large search field
-("Describe it: payment error screenshot  or  code: retry with backoff") with a Search button,
-a left result list (thumbnail, file name, kind/segment, bm25 or code location/focus, excerpt),
-a right detail pane with a thumbnail preview plus `Open` and `Reveal in Finder` actions (via
-`open` / `open -R`), and a status line. Queries run hybrid search on the main index (`DIGUP_DB`
-or `~/.digup/index.sqlite`): when the text model is installed (`DIGUP_MODELS` or DigUp's Models
-folder) the query is embedded with `query_prompt` and ranked by semantic z-score + word
-coverage (z/cos shown per row); without the model it falls back to FTS5 keywords and says
-"words only". A `code:` prefix routes to `code.sqlite` beside it with the code-retrieval prompt
-and definition-line focus. Enter submits, Up/Down moves the selection, and Open/Reveal run
-`open` through `std.sys.Process`. On start the window probes the main/code indexes and the text
-model: the header status says whether the index is ready (and whether `code.sqlite` exists),
-the Info button opens a pane with the main index path, code index path and model path, and a
-footer shows key hints plus the shown/total result count. A "Show:" chip row filters results by
-kind (All, Doc, Image, Audio, Video, Code); Up/Down skips filtered-out rows and selecting a chip
-jumps to the first matching hit.
+`src/digupui.blood` is a native desktop app built on the zrowui framework (`zrowui_ui`,
+`zrowui_lane`, `zrowui_host`, pinned in `package.lock`) and modelled on DigUp's search panel.
+The window is a declarative `Windows<Win, Msg>` state:
 
-The window runs its own loop (`Window.open` + `Scene.step_host_with` + `Window.poll_window` /
-`route_event_with` / `present`) instead of `ui.app.run`, which lets it hold long-lived state
-across frames and upload textures while the loop is running:
+- **Header**: `DigUp` heading, "local multimodal search" subtitle, a model-status badge
+  (`model ready` / `model loading` / `words only`) and an `Info` button that opens a modal
+  with the main index path, code index path, text model path and model note.
+- **Search row**: a styled `text_field` ("Describe it: payment error screenshot  or  code:
+  retry with backoff") with Enter submit and a primary `Search` button.
+- **Filter row**: pill chips for All / Doc / Image / Audio / Video / Code; selecting a chip
+  keeps only that kind and jumps the selection to the first matching hit.
+- **Body**: a 380 pt result panel (keyed, scrollable rows with a 44 pt thumbnail or kind glyph,
+  file name, kind badge, meta line and one-line excerpt; selected row highlighted, click to
+  select) and a detail card (name, path, kind badge + meta, large preview image fitted to
+  520x300, excerpt, `Open` / `Reveal in Finder` actions). Up/Down and Escape chords work on the
+  page; a footer shows the status text and "N shown / M" counter.
+- **Empty/loading states**: "No results yet" or "Searching…" in the list; "Nothing selected"
+  in the detail card.
 
-- **Resident model cache**: a background worker (`model_worker`) parses
-  `embeddinggemma-2-Q8_0.gguf` and builds its dequantized f32 `WeightCache` once at startup and
-  sends both through a channel to the UI thread, where they stay in `State` for the life of the
-  window. Searches reuse the resident model instead of reloading 310 MB per query (roughly
-  70 ms per query in release after the one-time load; the status/info pane shows
-  "text model ready (resident)"). While it loads, queries fall back to words only.
-- **Thumbnail previews**: a second background worker (`preview_worker`, woken via
-  `blood_ui_post_event`) renders result thumbnails off the UI thread through
-  `src/preview.blood` — images/screenshots decode and downscale (`preview_image_bytes`, SVG and
-  ImageIO-only formats included), PDFs render the matched page (`pdf_render_page`, `loc` is the
-  1-based page), and videos grab one frame at the matched second (`ffmpeg_video_frame` with
-  fast `-ss` seek + PNG pipe). The UI thread uploads returned RGBA8 pixels with
-  `Window.upload_image` (96 px row thumbnails, up to 768 px detail preview, cached by
-  kind/path/loc, released on eviction/close).
+`State` updates through messages (`apply_msg`); work that can wait is sent as `Job`s to a
+`zrowui_lane.Lane<Job, Msg>` worker (`beside`):
+
+- **Resident model cache**: `Job.LoadModel` parses `embeddinggemma-2-Q8_0.gguf` and builds its
+  dequantized f32 `WeightCache` once; the worker keeps both in local state across jobs and
+  answers `ModelLoaded`. `Job.Search` embeds the query (`query_prompt` / `code_query_prompt`)
+  with that resident model and runs `hybrid_search` (or `keyword_search` when the model is
+  absent/unloaded) on the main index (`DIGUP_DB` or `~/.digup/index.sqlite`) or, for a `code:`
+  prefix, on `code.sqlite` beside it. Rows carry kind, meta (z/cos or bm25, code lines/focus)
+  and excerpt; results replace the list only when their sequence matches the latest search.
+- **Thumbnail previews**: results queue `Job.Preview` requests rendered by
+  `digup.render_preview` (`src/preview.blood`: image/screenshot decode and downscale, PDF
+  matched page via `pdf_render_page`, video frame at the matched second via
+  `ffmpeg_video_frame`). Returned RGBA8 bytes arrive as `PreviewReady`; `settle` uploads them
+  with `AppSession.upload_image_rgba` into cached `Thumb` ids by kind/path/loc (128 px row
+  thumbnails, 768 px detail preview), deduplicating requests and remembering failed keys.
+- **Open / Reveal** run `open` / `open -R` on the worker (`std.sys.Process`).
 
 ```sh
-$B --db $S build --release -o digup-gui digupui.main   # 7.2 MB
+blood build --release digupui.main -o digup-gui   # ~12 MB
 ./digup-gui
 ```
 
-`ui` (with `allow_ffi: true` and the `blood_ui_live_relayout_cb` callback) and `ui.tokens` are
-dependencies; the GUI links the same `native/macos_media.m` bridge and process capability as
-the CLI, and binds `blood_ui_post_event` as a `shareable extern service` for worker wake-ups.
-Inside the sandboxed build shell the window host cannot connect (`digup-gui` exits with code 2
-and an NSXPC listener error), so visual verification needs a normal desktop terminal.
+The package pins `toolchain: "0.0.28"` and depends on `zrowui_ui`, `zrowui_host` and
+`zrowui_lane` from `https://github.com/StringNick/zrowui.git` (tag `latest`), plus the grants
+for their transitive packages in `package.blood`. The GUI still links the same
+`native/macos_media.m` bridge and process capability as the CLI.
+
+`blood test` includes headless zrowui tests (`src/digupui_tests.blood`) that drive the update
+logic, render the search panel through `AppSession` + `Headless` and write
+`.shots/digupui.png`. Setting `DIGUP_GUI_TEST_DB` to an indexed SQLite file also runs an
+end-to-end worker test (model load, hybrid search, preview render).
 
 ## Build and test
 
-Blood 0.0.26 lives in `.tools/blood-0.0.26/blood` (downloaded release, gitignored).
-The environment this repo was created in only allows atomic renames inside the
-primary checkout, so the compiler cache/store are redirected there:
+The package requires Blood 0.0.28 (declared as `toolchain: "0.0.28"` in `package.blood`;
+`blood toolchain list` shows installed toolchains). The compiler auto-switches to it:
 
 ```sh
-export BLOOD_CACHE_DIR=/Users/sternelee/www/github/blood/.digup-cache
-B=$PWD/.tools/blood-0.0.26/blood
-S=/Users/sternelee/www/github/blood/.digup-store
-$B --db $S check
-$B --db $S test
-$B --db $S build --release -o /Users/sternelee/www/github/blood/.digup-digup-bin
-$B --db $S build --release -o /Users/sternelee/www/github/blood/.digup-gemmatool gemmatool.main
-$B --db $S build --release -o digup-gui digupui.main
+blood check
+blood test                       # 61 tests incl. headless zrowui render/update tests
+blood build --release digup.main -o digup                 # CLI
+blood build --release gemmatool.main -o gemmatool         # dev tool
+blood build --release digupui.main -o digup-gui           # zrowui GUI (~12 MB)
 ```
 
-Outside that sandbox, plain `blood check` / `blood test` / `blood build` work in this checkout.
-`bsqlite` is pinned in `package.lock` (fetched at tag v0.0.26).
+`package.lock` pins `bsqlite`, `image`, `pdf`, `flac`, `svg` and zrowui packages to resolvable
+commits; run `blood pkg lock` after changing `package.blood`. `blood test` writes the rendered
+search panel to `.shots/digupui.png` (ignored by git).
 
 ## Layout
 
 ```
-package.blood   package manifest (deps: bsqlite, image, pdf, flac, svg, ui, ui.tokens; caps include Scheduler and Process; ffi bridge)
+package.blood   package manifest (deps: bsqlite, image, pdf, flac, svg, zrowui_ui/host/lane + grants; toolchain 0.0.28; ffi bridge)
 src/
   model.blood          FileKind, SegmentKind, Modality, IndexOptions, prompts
   rules.blood          classification, secrets, screenshots, project markers, skip rules
@@ -298,7 +302,8 @@ src/
   gemmatool.blood      tok / embed / check / imgcheck / imgprep / audiocheck / ocr / imgio / pdfpage dev tool
   preview.blood        GUI preview rendering: image/PDF page/video frame -> bounded RGBA8, fit_preview
   main.blood           CLI
-  digupui.blood        native desktop GUI (pkg/ui): custom window loop, resident model cache, thumbnails
+  digupui.blood        native desktop GUI on zrowui (zrowui_ui/lane): declarative Windows app, resident model, thumbnails
+  digupui_tests.blood  headless zrowui update/render tests + optional worker integration test
 native/macos_media.m   C/Obj-C framework bridge (Vision, ImageIO, AudioToolbox)
 examples/sample/       smoke-test documents
 ```

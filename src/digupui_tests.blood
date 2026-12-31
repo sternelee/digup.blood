@@ -1,0 +1,154 @@
+/// Tests for the zrowui-based DigUp GUI: pure update logic (filters, selection, preview request
+/// bookkeeping) and a headless render of the search panel that writes `.shots/digupui.png`.
+namespace digupui
+
+fn sample_rows() -> Vec<HitRow> {
+    [
+        HitRow { path: "/Users/me/Documents/lease.txt".clone(), name: "lease.txt".clone(), meta: "doc/chunk z=2.1 cos=0.73".clone(), excerpt: "payment error retry clause".clone(), kind_key: "doc".clone(), file_kind: "doc".clone(), loc: .None },
+        HitRow { path: "/Users/me/Pictures/screenshot.png".clone(), name: "screenshot.png".clone(), meta: "screenshot/image z=3.4 cos=0.91".clone(), excerpt: "".clone(), kind_key: "image".clone(), file_kind: "screenshot".clone(), loc: .None },
+        HitRow { path: "/Users/me/Documents/invoice.pdf".clone(), name: "invoice.pdf".clone(), meta: "pdf/page z=1.8 cos=0.62".clone(), excerpt: "Invoice 1042 payment error retry".clone(), kind_key: "doc".clone(), file_kind: "pdf".clone(), loc: .Some(1.0f64) },
+        HitRow { path: "/Users/me/Code/retry.py".clone(), name: "retry.py".clone(), meta: "code/lines lines 12-40 line 18".clone(), excerpt: "def retry_with_backoff(n):".clone(), kind_key: "code".clone(), file_kind: "code".clone(), loc: .Some(12.0f64) },
+    ]
+}
+
+test "visible rows skip filtered-out kinds" {
+    let s = State { results: sample_rows() }
+    assert visible_count(s) == 4u64
+    assert first_visible(s) == 0u64
+    s.kind_filter = "doc".clone()
+    assert visible_count(s) == 2u64
+    assert first_visible(s) == 0u64
+    s.selected = 0u64
+    assert step_visible(s, 1i64) == 2u64
+    assert step_visible(s, -1i64) == 2u64
+    s.kind_filter = "image".clone()
+    s.selected = 0u64
+    assert first_visible(s) == 1u64
+    assert step_visible(s, 1i64) == 1u64
+}
+
+test "preview requests are deduplicated and keyed by page" {
+    let s = State { results: [sample_rows()[2u64].clone()], selected: 0u64 }
+    sync_previews(mut s)
+    assert s.outbox.len() == 2u64
+    assert s.big_key == "p|pdf|/Users/me/Documents/invoice.pdf|1.0"
+    sync_previews(mut s)
+    assert s.outbox.len() == 2u64
+    // Same path on another page asks for fresh previews.
+    s.results[0u64].loc = .Some(2.0f64)
+    sync_previews(mut s)
+    assert s.outbox.len() == 4u64
+}
+
+test "results replace the list and queue previews only for the visible rows" {
+    let s = State { query: "invoice payment".clone() }
+    apply_msg(mut s, .Submit, zrowui_ui.UiEvent.empty())
+    assert s.outbox.len() == 1u64
+    if s.outbox[0u64] is .Search { seq, text, is_code, .. } {
+        assert seq == 1u64 && text == "invoice payment" && !is_code
+    } else {
+        assert false
+    }
+    assert s.status == "Searching…"
+    apply_msg(mut s, .Results { seq: 1u64, rows: sample_rows(), status: "4 results for invoice payment  ·  semantic + words".clone() }, zrowui_ui.UiEvent.empty())
+    assert s.results.len() == 4u64 && !s.searching
+    assert s.selected == 0u64
+    assert s.status == "4 results for invoice payment  ·  semantic + words"
+    // 1 big preview (doc has none -> code/doc rows skip; rows 1 screenshot, 2 pdf -> 2 thumbs; selected row doc -> none big)
+    assert s.big_key == ""
+    assert s.outbox.len() == 3u64
+    apply_msg(mut s, .Select(1u64), zrowui_ui.UiEvent.empty())
+    assert s.selected == 1u64
+    assert s.big_key == "p|screenshot|/Users/me/Pictures/screenshot.png|"
+    assert s.outbox.len() == 4u64
+    // Stale results (older seq) are ignored.
+    apply_msg(mut s, .Results { seq: 0u64, rows: Vec.new<HitRow>(), status: "old".clone() }, zrowui_ui.UiEvent.empty())
+    assert s.results.len() == 4u64
+}
+
+test "preview bytes wait for settle to upload" {
+    let s = State { results: sample_rows(), selected: 1u64 }
+    sync_previews(mut s)
+    apply_msg(mut s, .PreviewReady { key: "p|screenshot|/Users/me/Pictures/screenshot.png|".clone(), w: 2u32, h: 2u32, rgba: [255u8, 0u8, 0u8, 255u8] }, zrowui_ui.UiEvent.empty())
+    assert s.uploads.len() == 1u64
+    assert thumb_id(s, "p|screenshot|/Users/me/Pictures/screenshot.png|") == 0u64
+}
+
+test "the search panel renders with sample results and saves a shot" {
+    provide { zrowui_ui.Headless, std.sys.Host } {
+        let sess = zrowui_ui.AppSession.new<Msg>(zrowui_ui.AppConfig.default_with("DigUp", 1080u32, 720u32)) catch { _ => { assert false; return } }
+        defer sess.close()
+        let st = State {
+            query: "invoice payment".clone(),
+            status: "4 results for invoice payment  ·  semantic + words".clone(),
+            results: sample_rows(),
+            selected: 1u64,
+            db_path: "/Users/me/.digup/index.sqlite".clone(),
+            code_path: "/Users/me/.digup/code.sqlite".clone(),
+            model_exists: true,
+            model_ready: true,
+            model_note: "Text model ready · resident".clone(),
+            index_ok: true,
+        }
+        let px: [u8; 16] = [59u8, 130u8, 246u8, 255u8, 96u8, 165u8, 250u8, 255u8, 37u8, 99u8, 235u8, 255u8, 30u8, 64u8, 175u8, 255u8]
+        let img_id = sess.upload_image_rgba(2u32, 2u32, px)
+        assert img_id != 0u64
+        st.thumbs.push(Thumb { key: "p|screenshot|/Users/me/Pictures/screenshot.png|".clone(), image_id: img_id, w: 2u32, h: 2u32 })
+        st.thumbs.push(Thumb { key: "t|screenshot|/Users/me/Pictures/screenshot.png|".clone(), image_id: img_id, w: 2u32, h: 2u32 })
+        sess.mount(main_view(st))
+        let _ = sess.step_frame() catch { _ => { assert false; return } }
+        let msgs = sess.click_test_id("filter-image")
+        assert msgs.len() == 1u64
+        if msgs[0u64] is .Filter(v) { assert v == "image" } else { assert false }
+        std.sys.Fs.make_dir_all(".shots") catch { _ => () }
+        sess.save_png(".shots/digupui.png") catch { _ => { assert false } }
+    }
+}
+
+/// End-to-end smoke of the lane worker (resident model load, hybrid search, preview render)
+/// against a real index. Runs only when `DIGUP_GUI_TEST_DB` names an indexed SQLite file.
+test "worker search and preview round-trip with a real index" {
+    provide { std.sys.Host, std.tasks.PoolTasks, digup.MacMedia, zrowui_lane.LoopWakeQuiet } {
+        let db = std.sys.Env.var("DIGUP_GUI_TEST_DB") ?? ""
+        if db.len == 0u64 { return }
+        let jobs: zrowui_lane.Lane<Job, Msg> = zrowui_lane.Lane.new()
+        let desk = jobs.desk()
+        let port = jobs.port
+        let s = State {
+            query: "invoice payment".clone(),
+            db_path: db.clone(),
+            code_path: "/tmp/digup-no-code.sqlite".clone(),
+            model_path: default_model(),
+            model_exists: true,
+        }
+        desk.send(Job.LoadModel { path: default_model() })
+        apply_msg(mut s, .Submit, zrowui_ui.UiEvent.empty())
+        for j in move take_jobs(mut s) { let _ = desk.send(move j) }
+        scope {
+            let worker = fork { beside(port) }
+            let tries: u64 = 0u64
+            while s.results.len() == 0u64 && tries < 3000u64 {
+                for m in move desk.poll() { apply_msg(mut s, move m, zrowui_ui.UiEvent.empty()) }
+                if s.results.len() > 0u64 { break }
+                try { std.tasks.sleep(std.time.Duration { ns: 10_000_000i64 })? } catch { _ => () }
+                tries += 1u64
+            }
+            assert s.results.len() > 0u64
+            assert s.status.contains("results for invoice payment") || s.status.contains("words only")
+            // Previews requested for the results; render at least one of them.
+            for j in move take_jobs(mut s) { let _ = desk.send(move j) }
+            let ptries: u64 = 0u64
+            while s.uploads.len() == 0u64 && ptries < 3000u64 {
+                for m in move desk.poll() { apply_msg(mut s, move m, zrowui_ui.UiEvent.empty()) }
+                if s.uploads.len() > 0u64 { break }
+                try { std.tasks.sleep(std.time.Duration { ns: 10_000_000i64 })? } catch { _ => () }
+                ptries += 1u64
+            }
+            assert s.uploads.len() > 0u64
+            jobs.stop()
+            worker.join_ok()
+        }
+        desk.close()
+        jobs.close()
+    }
+}

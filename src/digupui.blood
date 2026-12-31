@@ -1,13 +1,14 @@
-/// Native desktop UI for digup.blood, modelled on DigUp's search panel: a large search field
-/// at the top, a result list on the left, a preview pane on the right and a status bar.
-/// Runs its own window loop (not `ui.app.run`) so the EmbeddingGemma 2 text model and its
-/// dequantized weight cache stay resident between searches, and so thumbnails for images,
-/// PDF pages and video frames render on a background worker and wake the loop when ready.
+/// Native desktop UI for digup.blood, built with the zrowui framework (`zrowui_ui`).
+/// A DigUp-style search panel: search field, kind filter chips, a result list with thumbnails,
+/// and a preview/detail pane. Work that can wait (index search, embedding, preview rendering,
+/// opening files) runs beside the interface on a `zrowui_lane` worker that keeps the
+/// EmbeddingGemma 2 text model and its dequantized weight cache resident between searches.
 namespace digupui
 
-@derive(Eq, Show)
+// ---- Messages ----
+
 pub enum Msg {
-    Query(str),
+    Query,
     Submit,
     Select(u64),
     Next,
@@ -15,73 +16,116 @@ pub enum Msg {
     Open,
     Reveal,
     ToggleInfo,
+    CloseInfo,
     Filter(str),
+    ModelLoaded { ok: bool, note: str },
+    Results { seq: u64, rows: Vec<HitRow>, status: str },
+    PreviewReady { key: str, w: u32, h: u32, rgba: Vec<u8> },
+    PreviewFailed { key: str, note: str },
+    Noop,
 }
 
-/// Wake event posted by background workers (preview render, model load) via
-/// `blood_ui_post_event`; the loop drains result channels and never routes it to the UI.
-pub const EV_WAKE: u32 = 0x4D01u32
+// ---- Data ----
 
-/// Thread-safe wake entry; the rest of `ui.WindowHost` is UI-thread only.
-priv shareable extern service HostWake {
-    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+pub struct HitRow {
+    pub path: str,
+    pub name: str,
+    pub meta: str,
+    pub excerpt: str,
+    pub kind_key: str,
+    pub file_kind: str,
+    pub loc: Option<f64>,
 }
 
-/// One preview/thumbnail request for the background worker.
-struct PreviewReq { key: str, kind: digup.FileKind, path: str, loc: Option<f64>, max_pixel: u64 }
+pub struct Thumb { pub key: str, pub image_id: u64, pub w: u32, pub h: u32 }
 
-/// One rendered thumbnail (packed RGBA8) or a failure note, addressed by request key.
-struct PreviewRes { key: str, ok: bool, w: u64, h: u64, rgba: Vec<u8>, err: str }
+pub struct Upload { pub key: str, pub w: u32, pub h: u32, pub rgba: Vec<u8> }
 
-/// One-shot model load result: the parsed GGUF plus its dequantized f32 weight cache.
-struct ModelRes { g: Option<digup.Gguf>, cache: Option<digup.WeightCache>, err: str }
+pub struct PreviewAsk { pub key: str, pub kind: str, pub path: str, pub loc: Option<f64>, pub max_pixel: u64 }
 
-struct HitRow {
-    path: str,
-    meta: str,
-    excerpt: str,
-    kind_key: str,
-    kind: digup.FileKind,
-    loc: Option<f64>,
+pub enum Job {
+    LoadModel { path: str },
+    Search { seq: u64, text: str, is_code: bool, target: str },
+    Preview { key: str, kind: str, path: str, loc: Option<f64>, max_pixel: u64 },
+    Open { path: str, reveal: bool },
 }
 
-struct CacheImg { key: str, id: ui.ImageId }
+@derive(Copy, Eq, Show)
+pub enum Win { Main }
 
-struct State {
-    query: str = "",
-    status: str = "",
-    results: Vec<HitRow> = Vec.new<HitRow>(),
-    selected: u64 = 0u64,
-    db_path: str = "",
-    code_path: str = "",
-    model_path: str = "",
-    model_ok: bool = false,
-    model_state: u8 = 0u8,
-    model_note: str = "",
-    index_ok: bool = false,
-    show_info: bool = false,
-    kind_filter: str = "",
-    // Resident EmbeddingGemma 2 text model + dequantized weight cache (loaded once, kept warm).
-    gguf: Option<digup.Gguf> = .None,
-    wcache: Option<digup.WeightCache> = .None,
-    // Thumbnails for result rows, keyed by `t:kind:path:loc`.
-    images: Vec<CacheImg> = Vec.new<CacheImg>(),
-    no_preview: Vec<str> = Vec.new<str>(),
-    // Large preview for the selected row, keyed by `p:kind:path:loc`.
-    preview_key: str = "",
-    preview_state: u8 = 0u8,
-    preview_id: ui.ImageId = ui.ImageId.none(),
-    preview_w: u64 = 0u64,
-    preview_h: u64 = 0u64,
-    preview_err: str = "",
-    inflight: Vec<str> = Vec.new<str>(),
+pub struct State {
+    pub query: str = "",
+    pub status: str = "",
+    pub results: Vec<HitRow> = Vec.new<HitRow>(),
+    pub selected: u64 = 0u64,
+    pub db_path: str = "",
+    pub code_path: str = "",
+    pub model_path: str = "",
+    pub model_exists: bool = false,
+    pub model_ready: bool = false,
+    pub model_note: str = "",
+    pub kind_filter: str = "",
+    pub show_info: bool = false,
+    pub seq: u64 = 0u64,
+    pub searching: bool = false,
+    pub index_ok: bool = false,
+    pub outbox: Vec<Job> = Vec.new<Job>(),
+    pub requested: Vec<str> = Vec.new<str>(),
+    pub thumbs: Vec<Thumb> = Vec.new<Thumb>(),
+    pub no_preview: Vec<str> = Vec.new<str>(),
+    pub uploads: Vec<Upload> = Vec.new<Upload>(),
+    pub big_key: str = "",
+    pub preview_error: str = "",
 }
 
-priv fn matches_filter(r: HitRow, f: str) -> bool {
+// ---- Pure helpers ----
+
+fn filter_key(k: digup.FileKind) -> str {
+    match k {
+        .Screenshot | .Image => "image",
+        .Pdf | .Doc => "doc",
+        .Audio => "audio",
+        .Video => "video",
+        .Code => "code",
+    }
+}
+
+fn kind_glyph(k: str) -> str {
+    if k == "image" { return "IMG" }
+    if k == "video" { return "VID" }
+    if k == "audio" { return "AUD" }
+    if k == "code" { return "CODE" }
+    "DOC"
+}
+
+fn previewable(kind: str) -> bool {
+    kind == "screenshot" || kind == "image" || kind == "pdf" || kind == "video"
+}
+
+fn loc_text(loc: Option<f64>) -> str {
+    match loc {
+        .Some(v) => "${v}",
+        .None => "",
+    }
+}
+
+fn preview_key(tag: str, r: HitRow) -> str {
+    "${tag}|${r.file_kind}|${r.path}|${loc_text(r.loc)}"
+}
+
+fn preview_ask(r: HitRow, tag: str, max_pixel: u64) -> Option<PreviewAsk> {
+    if previewable(r.file_kind.clone()) {
+        .Some(PreviewAsk { key: preview_key(tag, r.clone()), kind: r.file_kind.clone(), path: r.path.clone(), loc: r.loc, max_pixel: max_pixel })
+    } else {
+        .None
+    }
+}
+
+fn matches_filter(r: HitRow, f: str) -> bool {
     f.len == 0u64 || r.kind_key == f
 }
 
-priv fn visible_count(s: State) -> u64 {
+fn visible_count(s: State) -> u64 {
     let c: u64 = 0u64
     for r in s.results.view_of() {
         if matches_filter(r, s.kind_filter.clone()) { c += 1u64 }
@@ -89,7 +133,7 @@ priv fn visible_count(s: State) -> u64 {
     c
 }
 
-priv fn first_visible(s: State) -> u64 {
+fn first_visible(s: State) -> u64 {
     let i: u64 = 0u64
     while i < s.results.len() {
         if matches_filter(s.results[i], s.kind_filter.clone()) { return i }
@@ -98,7 +142,7 @@ priv fn first_visible(s: State) -> u64 {
     0u64
 }
 
-priv fn step_visible(s: State, dir: i64) -> u64 {
+fn step_visible(s: State, dir: i64) -> u64 {
     let n = s.results.len()
     if n == 0u64 { return 0u64 }
     let i = s.selected.to_i64()
@@ -114,82 +158,7 @@ priv fn step_visible(s: State, dir: i64) -> u64 {
     s.selected
 }
 
-priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
-    let ok = try {
-        let _ = std.sys.Fs.stat(path)?
-        true
-    } catch {
-        _ => false
-    }
-    ok
-}
-
-priv fn default_db() -> str needs { std.sys.Env } {
-    let chosen = std.sys.Env.var("DIGUP_DB")
-    if chosen is .Some(p) {
-        if p.len > 0u64 { return p }
-    }
-    let home = std.sys.Env.var("HOME") ?? "."
-    "${home}/.digup/index.sqlite"
-}
-
-priv fn code_db(db_path: str) -> str {
-    let dir = digup.parent_dir(db_path)
-    if dir.len == 0u64 { "code.sqlite" } else { "${dir}/code.sqlite" }
-}
-
-priv fn default_model() -> str needs { std.sys.Env } {
-    let chosen = std.sys.Env.var("DIGUP_MODELS")
-    if chosen is .Some(dir) {
-        if dir.len > 0u64 { return "${dir}/embeddinggemma-2-Q8_0.gguf" }
-    }
-    let home = std.sys.Env.var("HOME") ?? "."
-    "${home}/Library/Application Support/DigUp/Models/embeddinggemma-2-Q8_0.gguf"
-}
-
-priv fn model_exists(path: str) -> bool needs { std.sys.Fs } {
-    if path.len == 0u64 { return false }
-    let ok = try {
-        let _ = std.sys.Fs.stat(path)?
-        true
-    } catch {
-        _ => false
-    }
-    ok
-}
-
-priv fn filter_key(k: digup.FileKind) -> str {
-    match k {
-        .Screenshot | .Image => "image",
-        .Pdf | .Doc => "doc",
-        .Audio => "audio",
-        .Video => "video",
-        .Code => "code",
-    }
-}
-
-priv fn previewable(k: digup.FileKind) -> bool {
-    match k {
-        .Screenshot | .Image | .Pdf | .Video => true,
-        _ => false,
-    }
-}
-
-priv fn loc_key(loc: Option<f64>) -> str {
-    match loc {
-        .Some(v) => "${v}",
-        .None => "",
-    }
-}
-
-priv fn thumb_key_of(r: HitRow) -> str { "t:${r.kind.as_str()}:${r.path}:${loc_key(r.loc)}" }
-priv fn big_key_of(r: HitRow) -> str { "p:${r.kind.as_str()}:${r.path}:${loc_key(r.loc)}" }
-
-priv fn is_big_key(k: str) -> bool {
-    k.len >= 2u64 && k.byte(0u64) == 112u8 && k.byte(1u64) == 58u8
-}
-
-priv fn vec_has_str(v: Vec<str>, k: str) -> bool {
+fn vec_has_str(v: Vec<str>, k: str) -> bool {
     let i: u64 = 0u64
     while i < v.len() {
         if v[i] == k { return true }
@@ -198,102 +167,175 @@ priv fn vec_has_str(v: Vec<str>, k: str) -> bool {
     false
 }
 
-priv fn vec_remove_str(mut s: State, k: str) {
+fn thumb_id(s: State, key: str) -> u64 {
     let i: u64 = 0u64
-    while i < s.inflight.len() {
-        if s.inflight[i] == k {
-            let _ = try { let _ = s.inflight.swap_remove(i)?; true } catch { _ => false }
-            return
+    while i < s.thumbs.len() {
+        if s.thumbs[i].key == key { return s.thumbs[i].image_id }
+        i += 1u64
+    }
+    0u64
+}
+
+fn thumb_dims(s: State, key: str) -> (u32, u32) {
+    let i: u64 = 0u64
+    while i < s.thumbs.len() {
+        if s.thumbs[i].key == key { return (s.thumbs[i].w, s.thumbs[i].h) }
+        i += 1u64
+    }
+    (0u32, 0u32)
+}
+
+fn add_ask(mut s: State, ask: PreviewAsk) {
+    if thumb_id(s, ask.key.clone()) == 0u64 && !vec_has_str(s.requested, ask.key.clone()) && !vec_has_str(s.no_preview, ask.key.clone()) {
+        s.requested.push(ask.key.clone())
+        s.outbox.push(Job.Preview { key: ask.key.clone(), kind: ask.kind.clone(), path: ask.path.clone(), loc: ask.loc, max_pixel: ask.max_pixel })
+    }
+}
+
+/// Queues the missing preview requests: a large preview for the selected result and small
+/// thumbnails for the visible results (up to 64).
+fn sync_previews(mut s: State) {
+    let sel_ok = !s.show_info && s.selected < s.results.len() && matches_filter(s.results[s.selected], s.kind_filter.clone())
+    let sel_ask: Option<PreviewAsk> = if sel_ok { preview_ask(s.results[s.selected].clone(), "p", 768u64) } else { .None }
+    let want_big = ""
+    if sel_ask is .Some(a) { want_big = a.key.clone() }
+    if want_big != s.big_key {
+        s.big_key = want_big.clone()
+        s.preview_error = ""
+    }
+    if sel_ask is .Some(a) { add_ask(mut s, a.clone()) }
+    let n = s.results.len()
+    let i: u64 = 0u64
+    let shown: u64 = 0u64
+    while i < n && shown < 64u64 {
+        if matches_filter(s.results[i], s.kind_filter.clone()) {
+            shown += 1u64
+            let ask: Option<PreviewAsk> = preview_ask(s.results[i].clone(), "t", 128u64)
+            if ask is .Some(a) { add_ask(mut s, a.clone()) }
         }
         i += 1u64
     }
 }
 
-priv fn find_cache(s: State, key: str) -> ui.ImageId {
-    let i: u64 = 0u64
-    while i < s.images.len() {
-        if s.images[i].key == key { return s.images[i].id }
-        i += 1u64
+fn start_search(mut s: State) {
+    let q = s.query.trim()
+    if q.len == 0u64 {
+        s.status = "Type a few words, a name like invoice, or code: retry with backoff".clone()
+        return
     }
-    ui.ImageId.none()
+    let cq = digup.code_query_text(q)
+    let is_code = cq is .Some(_)
+    let text = if cq is .Some(ct) { ct.clone() } else { q.clone() }
+    if text.len == 0u64 {
+        s.status = "code: needs words to look for".clone()
+        return
+    }
+    s.seq += 1u64
+    let seq = s.seq
+    s.searching = true
+    s.results = Vec.new<HitRow>()
+    s.selected = 0u64
+    s.big_key = ""
+    s.preview_error = ""
+    s.status = "Searching…".clone()
+    let target = if is_code { s.code_path.clone() } else { s.db_path.clone() }
+    s.outbox.push(Job.Search { seq, text, is_code, target })
 }
 
-priv fn init_state() -> State needs { std.sys.Env, std.sys.Fs } {
+fn take_jobs(mut s: State) -> Vec<Job> {
+    std.mem.replace<Vec<Job>>(mut s.outbox, [])
+}
+
+// ---- Paths ----
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+fn default_db() -> str needs { std.sys.Env } {
+    let chosen = std.sys.Env.var("DIGUP_DB")
+    if chosen is .Some(p) {
+        if p.len > 0u64 { return p }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/.digup/index.sqlite"
+}
+
+fn code_db(db_path: str) -> str {
+    let dir = digup.parent_dir(db_path)
+    if dir.len == 0u64 { "code.sqlite" } else { "${dir}/code.sqlite" }
+}
+
+fn default_model() -> str needs { std.sys.Env } {
+    let chosen = std.sys.Env.var("DIGUP_MODELS")
+    if chosen is .Some(dir) {
+        if dir.len > 0u64 { return "${dir}/embeddinggemma-2-Q8_0.gguf" }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/Library/Application Support/DigUp/Models/embeddinggemma-2-Q8_0.gguf"
+}
+
+fn initial_state() -> State needs { std.sys.Env, std.sys.Fs } {
     let db = default_db()
     let code = code_db(db.clone())
     let model = default_model()
-    let mok = model_exists(model.clone())
+    let mok = file_exists(model.clone())
+    let iok = file_exists(db.clone())
     let s = State {
         db_path: db.clone(),
         code_path: code.clone(),
         model_path: model.clone(),
-        model_ok: mok,
-        model_state: if mok { 1u8 } else { 3u8 },
-        model_note: if mok { "text model loading…" } else { "text model missing — words only" },
-        index_ok: file_exists(db.clone()),
+        model_exists: mok,
+        model_ready: false,
+        model_note: if mok { "Text model loading…" } else { "Text model missing — words only" },
+        index_ok: iok,
     }
-    if s.index_ok {
+    if iok {
         let cm = if file_exists(code.clone()) { "code index ready" } else { "no code index yet (digup index <folder> --code)" }
         s.status = "Index ready · ${cm}"
     } else {
         s.status = "No index at ${db} — run: digup index <folder> --db ${db}"
     }
+    if mok { s.outbox.push(Job.LoadModel { path: model.clone() }) }
     s
 }
 
-/// Embeds a query with the resident text model when it is loaded; None means keyword-only.
-/// The model and its f32 weight cache are never reloaded here — they live in State.
-priv fn embed_query(s: State, text: str, is_code: bool) -> Option<Vec<f32>> needs { std.tasks.Tasks } {
-    match s.gguf {
-        .Some(g) => {
-            match s.wcache {
-                .Some(c) => {
-                    let prompt = if is_code { digup.code_query_prompt(text) } else { digup.query_prompt(text) }
-                    .Some(digup.embed_text(g, c, prompt))
-                },
-                .None => .None,
-            }
-        },
-        .None => .None,
-    }
+// ---- Background worker ----
+
+fn open_path(path: str, reveal: bool) needs { std.sys.Process } {
+    let cmd = std.sys.command("open")
+    if reveal { std.sys.arg(mut cmd, "-R") }
+    std.sys.arg(mut cmd, path)
+    let _: Option<std.sys.BytesOutput> = try { .Some(std.sys.run_bytes(cmd, 0u64)?) } catch { _ => .None }
 }
 
-priv fn search_files(mut s: State) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
-    let q = s.query.trim()
-    if q.len == 0u64 {
-        s.status = "Type a few words, a name like invoice, or code: retry"
-        return
-    }
-    let db_path = default_db()
-    let cq = digup.code_query_text(q)
-    let is_code = cq is .Some(_)
-    let text = if cq is .Some(ct) { ct.clone() } else { q.clone() }
-    if text.len == 0u64 {
-        s.status = "code: needs words to look for"
-        return
-    }
-    let target = if is_code { code_db(db_path.clone()) } else { db_path.clone() }
-    s.results = Vec.new<HitRow>()
-    s.selected = 0u64
+fn do_search(seq: u64, text: str, is_code: bool, target: str, model_ready: bool, model_present: bool, model_g: Option<digup.Gguf>, model_c: Option<digup.WeightCache>) -> Msg needs { std.sys.Fs, std.tasks.Tasks } {
     if !file_exists(target.clone()) {
-        if is_code {
-            s.status = "No code index at ${target}. Run: digup index <folder> --code --db ${db_path}"
-        } else {
-            s.status = "No index at ${target}. Run: digup index <folder> --db ${db_path}"
-        }
-        return
+        let st = if is_code { "No code index at ${target} — run: digup index <folder> --code" } else { "No index at ${target} — run: digup index <folder>" }
+        return .Results { seq, rows: Vec.new<HitRow>(), status: st.clone() }
     }
-    let opened: Option<bsqlite.Database> = try { .Some(digup.open_index(target)?) } catch { _ => .None }
+    let opened: Option<bsqlite.Database> = try { .Some(digup.open_index(target.clone())?) } catch { _ => .None }
     let db = match opened {
         .Some(d) => d,
-        .None => {
-            s.status = "Could not open index at ${target}"
-            return
-        },
+        .None => return .Results { seq, rows: Vec.new<HitRow>(), status: "Could not open index at ${target}" },
     }
     defer bsqlite.Database.close(move db)
+    let qv: Option<Vec<f32>> = if model_ready {
+        if model_g is .Some(g) {
+            if model_c is .Some(c) {
+                let prompt = if is_code { digup.code_query_prompt(text.clone()) } else { digup.query_prompt(text.clone()) }
+                .Some(digup.embed_text(g, c, prompt))
+            } else { .None }
+        } else { .None }
+    } else { .None }
+    let rows: Vec<HitRow> = Vec.new<HitRow>()
     if is_code {
-        let qv = embed_query(s, text.clone(), true)
         let found: Option<Vec<digup.RankedHit>> = try { .Some(digup.hybrid_search(mut db, text.clone(), 40u64, qv, true)?) } catch { _ => .None }
         match found {
             .Some(hits) => {
@@ -305,472 +347,505 @@ priv fn search_files(mut s: State) needs { std.sys.Env, std.sys.Fs, std.tasks.Ta
                     }
                     let focus: str = match h.focus { .Some(f) => " line ${f}", .None => "" }
                     let ex: str = match h.excerpt { .Some(e) => e.clone(), .None => "" }
-                    s.results.push(HitRow {
+                    rows.push(HitRow {
                         path: h.path.clone(),
+                        name: digup.base_name(h.path.clone()),
                         meta: "code/${h.segment.as_str()}${place}${focus}",
                         excerpt: ex,
                         kind_key: "code",
-                        kind: digup.FileKind.Code,
+                        file_kind: "code",
                         loc: h.loc,
                     })
                 }
-                s.status = "${s.results.len()} results in code for ${text}"
+                let n = rows.len()
+                return .Results { seq, rows: move rows, status: "${n} results in code for ${text}" }
             },
-            .None => { s.status = "Code search failed" },
+            .None => return .Results { seq, rows: Vec.new<HitRow>(), status: "Code search failed".clone() },
         }
     } else {
-        match embed_query(s, text.clone(), false) {
-            .Some(qv) => {
-                let found: Option<Vec<digup.RankedHit>> = try { .Some(digup.hybrid_search(mut db, text.clone(), 40u64, .Some(qv), false)?) } catch { _ => .None }
+        match qv {
+            .Some(v) => {
+                let found: Option<Vec<digup.RankedHit>> = try { .Some(digup.hybrid_search(mut db, text.clone(), 40u64, .Some(v), false)?) } catch { _ => .None }
                 match found {
                     .Some(hits) => {
                         for h in hits.view_of() {
                             let ex: str = match h.excerpt { .Some(e) => e.clone(), .None => "" }
                             let zs = match h.z { .Some(z) => " z=${z}", .None => "" }
                             let cs = match h.cosine { .Some(c) => " cos=${c}", .None => "" }
-                            s.results.push(HitRow {
+                            rows.push(HitRow {
                                 path: h.path.clone(),
+                                name: digup.base_name(h.path.clone()),
                                 meta: "${h.kind.as_str()}/${h.segment.as_str()}${zs}${cs}",
                                 excerpt: ex,
                                 kind_key: filter_key(h.kind).clone(),
-                                kind: h.kind,
+                                file_kind: h.kind.as_str().clone(),
                                 loc: h.loc,
                             })
                         }
-                        s.status = "${s.results.len()} results for ${text}  ·  semantic + words"
+                        let n = rows.len()
+                        return .Results { seq, rows: move rows, status: "${n} results for ${text}  ·  semantic + words" }
                     },
-                    .None => { s.status = "Search failed" },
+                    .None => return .Results { seq, rows: Vec.new<HitRow>(), status: "Search failed".clone() },
                 }
             },
             .None => {
                 let found: Option<Vec<digup.SearchHit>> = try { .Some(digup.keyword_search(mut db, text.clone(), 40u64)?) } catch { _ => .None }
-                let why = if s.model_state == 1u8 { "model loading" } else { "model not found" }
+                let why = if model_present { "model unavailable" } else { "model not found" }
                 match found {
                     .Some(hits) => {
                         for h in hits.view_of() {
                             let ex: str = match h.excerpt { .Some(e) => e.clone(), .None => "" }
-                            s.results.push(HitRow {
+                            rows.push(HitRow {
                                 path: h.path.clone(),
+                                name: digup.base_name(h.path.clone()),
                                 meta: "${h.kind.as_str()}/${h.segment.as_str()}  bm25 ${h.bm25}",
                                 excerpt: ex,
                                 kind_key: filter_key(h.kind).clone(),
-                                kind: h.kind,
+                                file_kind: h.kind.as_str().clone(),
                                 loc: h.loc,
                             })
                         }
-                        s.status = "${s.results.len()} results for ${text}  ·  words only (${why})"
+                        let n = rows.len()
+                        return .Results { seq, rows: move rows, status: "${n} results for ${text}  ·  words only (${why})" }
                     },
-                    .None => { s.status = "Search failed" },
+                    .None => return .Results { seq, rows: Vec.new<HitRow>(), status: "Search failed".clone() },
                 }
             },
         }
     }
 }
 
-priv fn open_path(path: str, reveal: bool) needs { std.sys.Process } {
-    let cmd = std.sys.command("open")
-    if reveal { std.sys.arg(mut cmd, "-R") }
-    std.sys.arg(mut cmd, path.clone())
-    let _: Option<std.sys.BytesOutput> = try { .Some(std.sys.run_bytes(cmd, 0u64)?) } catch { _ => .None }
-}
-
-/// Issues missing thumbnail/preview requests: the selected row's large preview and up to 64
-/// visible rows' small thumbnails. Keys already cached, in flight or known-failed are skipped.
-priv fn sync_previews(mut s: State, req_tx: std.sync.Sink<PreviewReq>) {
-    if !s.show_info {
-        let valid = s.selected < s.results.len() && matches_filter(s.results[s.selected], s.kind_filter.clone())
-        if valid {
-            let r = s.results[s.selected].clone()
-            if previewable(r.kind) {
-                let k = big_key_of(r.clone())
-                if k != s.preview_key {
-                    s.preview_key = k.clone()
-                    s.preview_state = 1u8
-                    s.preview_err = ""
-                }
-                if s.preview_state == 1u8 && !vec_has_str(s.inflight, k.clone()) {
-                    s.inflight.push(k.clone())
-                    let _ = req_tx.try_send(PreviewReq { key: k, kind: r.kind, path: r.path.clone(), loc: r.loc, max_pixel: 768u64 })
-                }
-            } else {
-                s.preview_key = ""
-                s.preview_state = 0u8
-            }
-        } else {
-            s.preview_key = ""
-            s.preview_state = 0u8
-        }
-    }
-    let shown: u64 = 0u64
-    let i: u64 = 0u64
-    while i < s.results.len() && shown < 64u64 {
-        let r = s.results[i].clone()
-        if matches_filter(r, s.kind_filter.clone()) {
-            shown += 1u64
-            if previewable(r.kind) {
-                let k = thumb_key_of(r.clone())
-                if find_cache(s, k.clone()).is_none() && !vec_has_str(s.no_preview, k.clone()) && !vec_has_str(s.inflight, k.clone()) {
-                    s.inflight.push(k.clone())
-                    let _ = req_tx.try_send(PreviewReq { key: k, kind: r.kind, path: r.path.clone(), loc: r.loc, max_pixel: 96u64 })
-                }
-            }
-        }
-        i += 1u64
-    }
-}
-
-priv fn render_req(req: PreviewReq) -> PreviewRes needs { std.sys.Fs, digup.MacMedia, std.sys.Process } {
-    match digup.render_preview(req.kind, req.path.clone(), req.loc, req.max_pixel) {
-        .Ok(p) => PreviewRes { key: req.key.clone(), ok: true, w: p.w, h: p.h, rgba: p.rgba, err: "" },
-        .Err(e) => PreviewRes { key: req.key.clone(), ok: false, w: 0u64, h: 0u64, rgba: Vec.new<u8>(), err: e },
-    }
-}
-
-/// Persistent preview worker: renders each queued thumbnail/PDF page/video frame in order and
-/// wakes the UI loop with EV_WAKE after every result.
-priv fn preview_worker(req_ch: std.sync.Channel<PreviewReq>, move done_tx: std.sync.Sink<PreviewRes>, host: u64) needs { std.sys.Fs, digup.MacMedia, std.sys.Process, HostWake } {
-    loop {
-        let got: Result<PreviewReq, std.sync.ChannelClosed> = try { .Ok(req_ch.recv()?) } catch { std.sync.ChannelClosed {} => .Err(std.sync.ChannelClosed {}) }
-        let req = match got {
-            .Ok(r) => r,
-            .Err(_) => break,
-        }
-        let res = render_req(req)
-        let _ = done_tx.try_send(res)
-        let _ = HostWake.post_event(host, EV_WAKE.to_u64(), 0u64, 0i64, 0i64)
-    }
-    std.sync.Sink.release<PreviewRes>(move done_tx)
-}
-
-/// One-shot background loader for the EmbeddingGemma 2 text model + dequantized weight cache.
-/// When `enabled` is false (no GGUF installed) it reports the missing model and exits.
-priv fn model_worker(move path: std.sync.Shared<str>, host: u64, move tx: std.sync.Sink<ModelRes>, enabled: bool) needs { std.sys.Fs, HostWake } {
-    let res = if !enabled {
-        ModelRes { g: .None, cache: .None, err: "text model missing" }
-    } else {
-        let p = path.with { s => s.clone() }
-        let loaded: Option<digup.Gguf> = try { .Some(digup.load_gguf(p)?) } catch { _ => .None }
-        match loaded {
-            .Some(g) => {
-                let c = digup.build_weight_cache(g)
-                ModelRes { g: .Some(g), cache: .Some(c), err: "" }
-            },
-            .None => ModelRes { g: .None, cache: .None, err: "model could not be loaded" },
-        }
-    }
-    std.sync.Shared.release<str>(path)
-    let _ = tx.try_send(res)
-    let _ = HostWake.post_event(host, EV_WAKE.to_u64(), 0u64, 0i64, 0i64)
-    std.sync.Sink.release<ModelRes>(move tx)
-}
-
-/// Drains model and preview results on the UI thread: installs the resident model, uploads
-/// returned thumbnails/previews to the window and stores their ImageIds. Returns true when
-/// anything changed so the loop can invalidate the scene.
-priv fn drain_workers(mut s: State, mut sh: ui.Window, res_ch: std.sync.Channel<PreviewRes>, model_ch: std.sync.Channel<ModelRes>) -> bool needs { ui.WindowHost } {
-    let changed = false
-    loop {
-        match model_ch.try_recv() {
-            .Ok(m) => {
-                let ModelRes { g, cache, err } = m
-                match g {
-                    .Some(gg) => {
-                        s.gguf = .Some(gg)
-                        s.wcache = cache
-                        s.model_state = 2u8
-                        s.model_note = "text model ready (resident)"
-                        s.model_ok = true
+/// The background lane worker: keeps the EmbeddingGemma 2 text model + dequantized weight cache
+/// resident for the life of the window and renders previews / opens files as asked.
+fn beside(port: std.sync.Channel<zrowui_lane.LaneWorker<Job, Msg>>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, digup.MacMedia, zrowui_lane.LoopWake } {
+    let .Some(lane) = zrowui_lane.LaneWorker.at(port) else { return }
+    defer lane.close()
+    let model_g: Option<digup.Gguf> = .None
+    let model_c: Option<digup.WeightCache> = .None
+    let model_ready = false
+    let model_present = false
+    while lane.next() is .Some(job) {
+        match move job {
+            .LoadModel { path } => {
+                let loaded: Option<digup.Gguf> = try { .Some(digup.load_gguf(path)?) } catch { _ => .None }
+                match loaded {
+                    .Some(g) => {
+                        let c = digup.build_weight_cache(g)
+                        model_g = .Some(g)
+                        model_c = .Some(c)
+                        model_ready = true
+                        model_present = true
+                        lane.answer(.ModelLoaded { ok: true, note: "Text model ready · resident".clone() })
                     },
                     .None => {
-                        s.gguf = .None
-                        s.wcache = cache
-                        s.model_state = 3u8
-                        let why = if err.len > 0u64 { err } else { "model could not be loaded" }
-                        s.model_note = "${why} — words only"
+                        model_ready = false
+                        model_present = true
+                        lane.answer(.ModelLoaded { ok: false, note: "Text model could not be loaded · words only".clone() })
                     },
                 }
-                changed = true
             },
-            .Err(_) => break,
-        }
-    }
-    loop {
-        match res_ch.try_recv() {
-            .Ok(res) => {
-                let PreviewRes { key, ok, w, h, rgba, err } = res
-                vec_remove_str(mut s, key.clone())
-                if is_big_key(key.clone()) {
-                    if s.preview_key == key {
-                        if ok && rgba.len() > 0u64 && w > 0u64 && h > 0u64 {
-                            let id = sh.upload_image(rgba.view_of(), w, h)
-                            if !id.is_none() {
-                                if !s.preview_id.is_none() { sh.release_image(s.preview_id) }
-                                s.preview_id = id
-                                s.preview_w = w
-                                s.preview_h = h
-                                s.preview_state = 2u8
-                                s.preview_err = ""
-                            } else {
-                                s.preview_state = 3u8
-                                s.preview_err = "could not upload preview"
-                            }
-                        } else {
-                            s.preview_state = 3u8
-                            s.preview_err = if err.len > 0u64 { err } else { "no preview available" }
+            .Search { seq, text, is_code, target } => {
+                let msg = do_search(seq, text, is_code, target, model_ready, model_present, model_g, model_c)
+                lane.answer(msg)
+            },
+            .Preview { key, kind, path, loc, max_pixel } => {
+                let parsed = digup.FileKind.from_str(kind)
+                match parsed {
+                    .Some(fk) => {
+                        match digup.render_preview(fk, path, loc, max_pixel) {
+                            .Ok(p) => lane.answer(.PreviewReady { key, w: p.w.to_u32(), h: p.h.to_u32(), rgba: p.rgba }),
+                            .Err(e) => lane.answer(.PreviewFailed { key, note: e }),
                         }
-                        changed = true
-                    }
-                } else if ok && rgba.len() > 0u64 && w > 0u64 && h > 0u64 {
-                    let id = sh.upload_image(rgba.view_of(), w, h)
-                    if !id.is_none() {
-                        if s.images.len() >= 96u64 {
-                            let popped = try { s.images.swap_remove(0u64)? } catch { _ => CacheImg { key: "", id: ui.ImageId.none() } }
-                            if !popped.id.is_none() { sh.release_image(popped.id) }
-                        }
-                        s.images.push(CacheImg { key, id })
-                        changed = true
-                    } else {
-                        s.no_preview.push(key)
-                    }
-                } else {
-                    s.no_preview.push(key)
+                    },
+                    .None => lane.answer(.PreviewFailed { key, note: "no preview".clone() }),
                 }
             },
-            .Err(_) => break,
-        }
-    }
-    changed
-}
-
-priv fn draw(s: State, mut v: ui.View<Msg>) {
-    let bg = ui.Color.srgb(244u8, 245u8, 249u8, 1.0)
-    let card_c = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-    let ink = ui.Color.srgb(26u8, 30u8, 40u8, 1.0)
-    let muted = ui.Color.srgb(104u8, 110u8, 124u8, 1.0)
-    let edge = ui.Color.srgb(219u8, 223u8, 232u8, 1.0)
-    let sel = ui.Color.srgb(228u8, 238u8, 255u8, 1.0)
-    let thumb_bg = ui.Color.srgb(232u8, 235u8, 242u8, 1.0)
-    let root = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.all(18.0) })
-    let title = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
-    let ink_st = v.style(ui.Style { color: .Some(ink) })
-    let muted_st = v.style(ui.Style { color: .Some(muted) })
-    let card = v.style(ui.Style { bg: .Some(card_c), radius: 12.0, border_w: 1.0, border: .Some(edge), clip_children: true, pad: ui.Insets.all(8.0) })
-    let row_sel = v.style(ui.Style { bg: .Some(sel), radius: 8.0, pad: ui.Insets.all(8.0) })
-    let row_plain = v.style(ui.Style { radius: 8.0, pad: ui.Insets.all(8.0) })
-    let thumb_st = v.style(ui.Style { bg: .Some(thumb_bg), radius: 6.0, clip_children: true })
-    let field_st = v.style(ui.Style { bg: .Some(card_c), radius: 10.0, border_w: 1.0, border: .Some(edge), color: .Some(ink) })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
-        v.key(ui.KeyIn.Enter, ui.Mods {}, .Submit)
-        v.key(ui.KeyIn.Down, ui.Mods {}, .Next)
-        v.key(ui.KeyIn.Up, ui.Mods {}, .Prev)
-        v.row("head", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.text("brand", "DigUp", title)
-            v.space()
-            v.text("status", s.status.clone(), muted_st)
-            v.button("info", if s.show_info { "Close info" } else { "Info" }, .ToggleInfo)
-        }
-        v.row("searchrow", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.field("query", "Describe it: payment error screenshot  or  code: retry with backoff", s.query.clone(), ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: field_st }, |move text| .Query(move text))
-            v.button("submit", "Search", .Submit)
-        }
-        v.row("filters", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.text("flabel", "Show:", muted_st)
-            v.button("f_all", if s.kind_filter.len() == 0u64 { "● All" } else { "All" }, .Filter("".clone()))
-            v.button("f_doc", if s.kind_filter == "doc" { "● Doc" } else { "Doc" }, .Filter("doc".clone()))
-            v.button("f_image", if s.kind_filter == "image" { "● Image" } else { "Image" }, .Filter("image".clone()))
-            v.button("f_audio", if s.kind_filter == "audio" { "● Audio" } else { "Audio" }, .Filter("audio".clone()))
-            v.button("f_video", if s.kind_filter == "video" { "● Video" } else { "Video" }, .Filter("video".clone()))
-            v.button("f_code", if s.kind_filter == "code" { "● Code" } else { "Code" }, .Filter("code".clone()))
-        }
-        v.row("body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-            v.scroll("results", ui.Box { w: .Fixed { pt: 380.0 }, h: .Fill, style: card }) { mut v =>
-                if s.results.len() == 0u64 {
-                    v.col("empty", ui.Box { gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.all(12.0) }) }) { mut v =>
-                        v.text("empty_t", "No results yet", ink_st)
-                        v.text("empty_h", "Search words you remember, text on a screenshot, a photo subject or a sound.", muted_st)
-                    }
-                }
-                let i: u64 = 0u64
-                for r in s.results.view_of() {
-                    if matches_filter(r, s.kind_filter.clone()) {
-                        let st = if i == s.selected { row_sel } else { row_plain }
-                        let tkey = thumb_key_of(r.clone())
-                        let tid = find_cache(s, tkey)
-                        v.row("row${i}", ui.Box { h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
-                            if !tid.is_none() {
-                                v.image("th${i}", ui.Size { w: 44.0, h: 44.0 }, tid)
-                            } else {
-                                v.rect("ph${i}", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, style: thumb_st })
-                            }
-                            v.col("rc${i}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                v.text("p${i}", digup.base_name(r.path.clone()), ink_st)
-                                v.text("m${i}", r.meta.clone(), muted_st)
-                                if r.excerpt.len > 0u64 {
-                                    v.text("e${i}", r.excerpt.clone(), muted_st)
-                                }
-                            }
-                        }
-                        v.on_click(.Select(i))
-                    }
-                    i += 1u64
-                }
-            }
-            v.col("detail", ui.Box { h: .Fill, gap: 10.0, style: card }) { mut v =>
-                if s.show_info {
-                    v.text("ititle", "Indexes and model", ink_st)
-                    v.text("idb", "Main index: ${s.db_path}", ink_st)
-                    v.text("icode", "Code index: ${s.code_path}", ink_st)
-                    v.text("imodel", "Text model: ${s.model_path}", ink_st)
-                    v.text("imodel2", s.model_note.clone(), muted_st)
-                    v.text("ihint", "Set DIGUP_DB / DIGUP_MODELS to override. The model stays loaded for the life of the window; previews render on a background worker.", muted_st)
-                } else if s.selected < s.results.len() && matches_filter(s.results[s.selected], s.kind_filter.clone()) {
-                    let r = s.results[s.selected].clone()
-                    v.text("dpath", r.path.clone(), ink_st)
-                    v.text("dmeta", r.meta.clone(), muted_st)
-                    if previewable(r.kind) {
-                        if s.preview_state == 2u8 && !s.preview_id.is_none() {
-                            let (fw, fh) = digup.fit_preview(s.preview_w, s.preview_h, 360.0, 240.0)
-                            v.row("prevrow", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
-                                v.image("preview", ui.Size { w: fw, h: fh }, s.preview_id)
-                            }
-                        } else if s.preview_state == 1u8 {
-                            v.text("pload", "Loading preview…", muted_st)
-                        } else if s.preview_state == 3u8 {
-                            v.text("perr", "No preview: ${s.preview_err}", muted_st)
-                        }
-                    }
-                    if r.excerpt.len > 0u64 {
-                        v.text("dexc", r.excerpt.clone(), ink_st)
-                    }
-                    v.row("actions", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
-                        v.button("open", "Open", .Open)
-                        v.button("reveal", "Reveal in Finder", .Reveal)
-                    }
-                } else {
-                    v.text("dempty", "Select a result to see its details", muted_st)
-                }
-            }
-        }
-        v.row("foot", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-            v.text("hints", "Enter / Search: search   ·   Up/Down: select   ·   Open: open file   ·   Reveal: show in Finder", muted_st)
-            v.space()
-            if s.results.len() > 0u64 {
-                v.text("counter", "${visible_count(s)} shown / ${s.results.len()}", muted_st)
-            }
+            .Open { path, reveal } => {
+                open_path(path, reveal)
+                lane.answer(.Noop)
+            },
         }
     }
 }
 
-priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.sys.Process } {
-    match msg {
-        .Query(text) => { s.query = text.clone() }
-        .Submit => {
-            search_files(mut s)
-            if s.results.len() > 0u64 && !matches_filter(s.results[s.selected], s.kind_filter.clone()) {
-                s.selected = first_visible(s)
+// ---- Updates ----
+
+fn apply_preview_ready(mut s: State, key: str, w: u32, h: u32, move rgba: Vec<u8>) {
+    s.uploads.push(Upload { key: key.clone(), w, h, rgba })
+}
+
+fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
+    match move msg {
+        .Query => { s.query = ev.value.clone() }
+        .Submit => { start_search(mut s) }
+        .Select(i) => {
+            if i != s.selected {
+                s.selected = i
+                sync_previews(mut s)
             }
-        }
-        .Select(i) => { s.selected = i }
-        .Next => { s.selected = step_visible(s, 1i64) },
-        .Prev => { s.selected = step_visible(s, -1i64) },
+        },
+        .Next => {
+            s.selected = step_visible(s, 1i64)
+            sync_previews(mut s)
+        },
+        .Prev => {
+            s.selected = step_visible(s, -1i64)
+            sync_previews(mut s)
+        },
         .Open => {
             if s.selected < s.results.len() {
-                open_path(s.results[s.selected].path.clone(), false)
+                s.outbox.push(Job.Open { path: s.results[s.selected].path.clone(), reveal: false })
             }
         },
         .Reveal => {
             if s.selected < s.results.len() {
-                open_path(s.results[s.selected].path.clone(), true)
+                s.outbox.push(Job.Open { path: s.results[s.selected].path.clone(), reveal: true })
             }
         },
         .ToggleInfo => { s.show_info = !s.show_info }
+        .CloseInfo => { s.show_info = false }
         .Filter(f) => {
             s.kind_filter = f.clone()
             s.selected = first_visible(s)
+            sync_previews(mut s)
+        },
+        .ModelLoaded { ok, note } => {
+            s.model_ready = ok
+            s.model_note = note.clone()
+        },
+        .Results { seq, rows, status } => {
+            if seq == s.seq {
+                s.searching = false
+                s.results = move rows
+                s.status = status.clone()
+                s.selected = first_visible(s)
+                s.big_key = ""
+                s.preview_error = ""
+                sync_previews(mut s)
+            }
+        },
+        .PreviewReady { key, w, h, rgba } => { apply_preview_ready(mut s, key, w, h, move rgba) },
+        .PreviewFailed { key, note } => {
+            if !vec_has_str(s.no_preview, key.clone()) { s.no_preview.push(key.clone()) }
+            if key == s.big_key { s.preview_error = note.clone() }
+        },
+        .Noop => (),
+    }
+}
+
+impl zrowui_ui.Windows<Win, Msg> for State {
+    fn windows(s: State) -> Vec<zrowui_ui.Window<Win>> {
+        [zrowui_ui.Window.new<Win>(.Main, "DigUp").size(1080.0f32, 720.0f32)]
+    }
+
+    fn view(mut s: State, win: Win, _screen: zrowui_host.Screen) -> zrowui_ui.View<Msg> {
+        match win {
+            .Main => main_view(s),
         }
     }
-    cmds
-}
 
-/// Runs the window's custom event loop: polls host events (dropping worker wake-ups), routes them
-/// into the scene, drains worker channels on the UI thread, and steps/presents frames. The text
-/// model and weight cache loaded by the model worker stay in `state` for the life of the window.
-priv fn gui_loop(
-    mut sh: ui.Window,
-    mut state: State,
-    mut scene: ui.Scene<Msg>,
-    req_ch: std.sync.Channel<PreviewReq>,
-    res_ch: std.sync.Channel<PreviewRes>,
-    model_ch: std.sync.Channel<ModelRes>,
-    host: u64,
-    model_path: str,
-    want_model: bool,
-) -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, digup.MacMedia, HostWake } {
-    let req_tx = req_ch.sink()
-    let text = ui.OutlineText {}
-    let ev0 = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
-    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64u64, ev0)
-    let open = true
-    let mpath = std.sync.Shared.new<str>(model_path.clone())
-    sync_previews(mut state, req_tx)
-    scope {
-        let preview_task: std.tasks.Task<(), std.tasks.NoError> = fork { preview_worker(req_ch, res_ch.sink(), host) }
-        let model_task: std.tasks.Task<(), std.tasks.NoError> = fork { model_worker(mpath.share(), host, model_ch.sink(), want_model) }
-        while open && !scene.quit && sh.is_open() {
-            let wait_ms: u64 = if scene.wants_frame() { 16u64 } else { 100u64 }
-            let n = {
-                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
-                sh.poll_window(wait_ms, mut into, mut scene, text, false)
-            }
-            for i in 0..n {
-                let ev: ui.engine.HostEvent = ev_buf.get(i)
-                if ev.kind == EV_WAKE { continue }
-                if !sh.route_event_with(ev, mut scene, mut state, draw, on) {
-                    open = false
-                    break
-                }
-            }
-            if !open { break }
-            if drain_workers(mut state, mut sh, res_ch, model_ch) {
-                scene.invalidate()
-            }
-            sync_previews(mut state, req_tx)
-            let kind = scene.step_host_with(state, mut sh, draw)
-            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
-                let _ = sh.present(mut scene, kind, scene.wants_frame())
-            }
-        }
-        // Close the preview request channel so the worker exits, then join both workers.
-        std.sync.Sink.close(req_tx)
-        std.tasks.Task.join_ok(move preview_task)
-        std.tasks.Task.join_ok(move model_task)
+    fn update(mut s: State, _from: Option<Win>, move msg: Msg, move ev: zrowui_ui.UiEvent, mut _desk: zrowui_ui.WindowDesk<Win>) {
+        apply_msg(mut s, move msg, move ev)
     }
-    std.sync.Shared.release<str>(move mpath)
-    std.sync.Sink.release<PreviewReq>(move req_tx)
-    0u8
+
+    fn closed(mut s: State, win: Win, mut desk: zrowui_ui.WindowDesk<Win>) {
+        match win {
+            .Main => desk.quit(),
+        }
+    }
+
+    fn settle(mut s: State, win: Win, mut sess: zrowui_ui.AppSession<Msg>) -> bool {
+        match win {
+            .Main => settle_uploads(mut s, mut sess),
+        }
+    }
 }
 
-priv fn run_gui() -> u8 needs { ui.WindowHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, digup.MacMedia, HostWake } {
-    let sh = ui.Window.open(1020.0, 660.0, "DigUp", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
-    if !sh.is_open() { return 2u8 }
-    defer sh.close()
-    let host = sh.host_handle()
-    let res_ch: std.sync.Channel<PreviewRes> = std.sync.Channel.unbounded<PreviewRes>()
-    let req_ch: std.sync.Channel<PreviewReq> = std.sync.Channel.unbounded<PreviewReq>()
-    let model_ch: std.sync.Channel<ModelRes> = std.sync.Channel.unbounded<ModelRes>()
-    let state = init_state()
-    let model_path = state.model_path.clone()
-    let want_model = state.model_ok
-    let scene = ui.Scene.open<Msg>(1024u64, 1020.0, 660.0)
-    let rc = gui_loop(mut sh, mut state, mut scene, req_ch, res_ch, model_ch, host, model_path, want_model)
-    std.sync.Channel.release<PreviewReq>(move req_ch)
-    std.sync.Channel.release<PreviewRes>(move res_ch)
-    std.sync.Channel.release<ModelRes>(move model_ch)
-    rc
+fn settle_uploads(mut s: State, mut sess: zrowui_ui.AppSession<Msg>) -> bool {
+    let changed = false
+    while !s.uploads.is_empty() {
+        let u = try { s.uploads.remove(0u64)? } catch { _ => break }
+        let Upload { key, w, h, rgba } = u
+        let id = sess.upload_image_rgba(w, h, rgba.view_of())
+        if id != 0u64 {
+            s.thumbs.push(Thumb { key: key.clone(), image_id: id, w, h })
+        } else {
+            if !vec_has_str(s.no_preview, key.clone()) { s.no_preview.push(key.clone()) }
+            if key == s.big_key { s.preview_error = "preview upload failed".clone() }
+        }
+        changed = true
+    }
+    changed
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
-    provide { ui.WindowHost, std.tasks.PoolTasks, digup.MacMedia, std.sys.SystemProcess, HostWake } {
-        run_gui()
+// ---- Views ----
+
+fn filter_chip(th: zrowui_ui.Theme, label: str, value: str, current: str) -> zrowui_ui.View<Msg> {
+    let active = current == value
+    let st = zrowui_ui.Style.new()
+        .height(30.0f32)
+        .padding_xy(12.0f32, 4.0f32)
+        .border_radius(15.0f32)
+        .border(1.0f32, if active { th.border_focus } else { th.border })
+        .background_color(if active { zrowui_ui.with_alpha(th.primary, 48u8) } else { th.bg_surface })
+        .color(if active { th.text_primary } else { th.text_secondary })
+        .font_size(12.0f32)
+        .bold()
+        .hover_bg(th.bg_elevated)
+        .focus_border(th.border_focus)
+    zrowui_ui.button<Msg>(label, st, .Filter(value.clone())).with_test_id("filter-${value}")
+}
+
+fn result_row(th: zrowui_ui.Theme, r: HitRow, idx: u64, selected: bool, thumb: u64) -> zrowui_ui.View<Msg> {
+    let accent = match r.kind_key {
+        "image" => th.primary,
+        "audio" => th.success,
+        "video" => th.warning,
+        "code" => th.border_focus,
+        _ => th.text_secondary,
+    }
+    let kids: Vec<zrowui_ui.View<Msg>> = []
+    if thumb != 0u64 {
+        kids.push(zrowui_ui.image_view<Msg>(thumb, zrowui_ui.Style.new().size(44.0f32, 44.0f32).flex_shrink(0.0f32).border_radius(6.0f32).clip(true).background_color(th.bg_input)))
+    } else {
+        kids.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().size(44.0f32, 44.0f32).flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).background_color(th.bg_input).border_radius(6.0f32), [
+            zrowui_ui.text<Msg>(kind_glyph(r.kind_key.clone()), zrowui_ui.Style.new().font_size(10.0f32).bold().color(th.text_muted)),
+        ]))
+    }
+    let name = zrowui_ui.text<Msg>(r.name.clone(), zrowui_ui.Style.new().font_size(13.5f32).bold().color(th.text_primary).flex_grow(1.0f32).max_lines(1u32).ellipsis())
+    let badge = zrowui_ui.styled_badge<Msg>(th, r.kind_key.clone(), accent)
+    let title_row = zrowui_ui.row<Msg>(zrowui_ui.Style.new().align_items(.Center).gap(6.0f32).flex_grow(1.0f32), [name, badge])
+    let texts: Vec<zrowui_ui.View<Msg>> = [title_row]
+    if r.meta.len > 0u64 {
+        texts.push(zrowui_ui.text<Msg>(r.meta.clone(), zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted).max_lines(1u32).ellipsis()))
+    }
+    if r.excerpt.len > 0u64 {
+        texts.push(zrowui_ui.text<Msg>(r.excerpt.clone(), zrowui_ui.Style.new().font_size(12.0f32).color(th.text_secondary).max_lines(1u32).ellipsis()))
+    }
+    kids.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).gap(2.0f32), move texts))
+    let row_st = zrowui_ui.Style.new()
+        .flex_row()
+        .align_items(.Center)
+        .gap(10.0f32)
+        .padding(8.0f32)
+        .border_radius(10.0f32)
+        .background_color(if selected { zrowui_ui.with_alpha(th.primary, 44u8) } else { th.bg_surface })
+        .border(1.0f32, if selected { th.border_focus } else { zrowui_ui.with_alpha(th.border, 0u8) })
+        .hover_bg(th.bg_elevated)
+        .cursor(.Pointer)
+        .flex_shrink(0.0f32)
+    zrowui_ui.row<Msg>(row_st, move kids).with_id("row-${idx}").on_click(.Select(idx))
+}
+
+fn results_panel(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
+    let rows: Vec<zrowui_ui.View<Msg>> = []
+    if visible_count(s) == 0u64 {
+        if s.searching {
+            rows.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().padding(20.0f32).align_items(.Center).gap(6.0f32), [
+                zrowui_ui.card_title<Msg>(th, "Searching…"),
+                zrowui_ui.muted_text<Msg>(th, "Ranking matches from the index."),
+            ]))
+        } else {
+            rows.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().padding(20.0f32).align_items(.Center).gap(6.0f32), [
+                zrowui_ui.card_title<Msg>(th, "No results yet"),
+                zrowui_ui.muted_text<Msg>(th, "Search words you remember, text on a screenshot, a photo subject or a sound."),
+            ]))
+        }
+    } else {
+        let n = s.results.len()
+        let i: u64 = 0u64
+        while i < n {
+            if matches_filter(s.results[i], s.kind_filter.clone()) {
+                let r = s.results[i].clone()
+                let tid = thumb_id(s, preview_key("t", r.clone()))
+                rows.push(result_row(th, r, i, i == s.selected, tid))
+            }
+            i += 1u64
+        }
+    }
+    let area_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32)
+    let scroll = zrowui_ui.scroll_area<Msg>(area_style, move rows).with_id("results-scroll")
+    let panel_st = zrowui_ui.Style.new()
+        .flex_col()
+        .width(380.0f32)
+        .flex_shrink(0.0f32)
+        .padding(8.0f32)
+        .gap(6.0f32)
+        .background_color(th.bg_surface)
+        .border(1.0f32, th.border)
+        .border_radius(th.radius_lg)
+        .clip(true)
+    zrowui_ui.col<Msg>(panel_st, [scroll])
+}
+
+fn detail_view(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
+    let card_st = zrowui_ui.Style.new()
+        .flex_col()
+        .flex_grow(1.0f32)
+        .flex_basis(0.0f32)
+        .min_width(0.0f32)
+        .gap(12.0f32)
+        .padding(16.0f32)
+        .background_color(th.bg_surface)
+        .border(1.0f32, th.border)
+        .border_radius(th.radius_lg)
+        .clip(true)
+    let valid = s.selected < s.results.len() && matches_filter(s.results[s.selected], s.kind_filter.clone())
+    if !valid {
+        let empty_kids: Vec<zrowui_ui.View<Msg>> = [
+            zrowui_ui.text<Msg>("Nothing selected", zrowui_ui.Style.new().font_size(18.0f32).bold().color(th.text_primary)),
+            zrowui_ui.muted_text<Msg>(th, "Pick a result on the left to preview it here."),
+        ]
+        return zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).align_items(.Center).justify_content(.Center).gap(8.0f32).padding(16.0f32).background_color(th.bg_surface).border(1.0f32, th.border).border_radius(th.radius_lg).clip(true), move empty_kids)
+    }
+    let r = s.results[s.selected].clone()
+    let accent = match r.kind_key {
+        "image" => th.primary,
+        "audio" => th.success,
+        "video" => th.warning,
+        "code" => th.border_focus,
+        _ => th.text_secondary,
+    }
+    let content: Vec<zrowui_ui.View<Msg>> = []
+    content.push(zrowui_ui.text<Msg>(r.name.clone(), zrowui_ui.Style.new().font_size(19.0f32).bold().color(th.text_primary).flex_shrink(0.0f32).max_lines(2u32).ellipsis()))
+    content.push(zrowui_ui.text<Msg>(r.path.clone(), zrowui_ui.Style.new().font_size(11.5f32).color(th.text_muted).flex_shrink(0.0f32).max_lines(2u32)))
+    let meta_kids: Vec<zrowui_ui.View<Msg>> = [zrowui_ui.styled_badge<Msg>(th, r.kind_key.clone(), accent)]
+    if r.meta.len > 0u64 {
+        meta_kids.push(zrowui_ui.muted_text<Msg>(th, r.meta.clone()))
+    }
+    content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().align_items(.Center).gap(8.0f32).flex_shrink(0.0f32), move meta_kids))
+    if previewable(r.file_kind.clone()) {
+        let big_k = preview_key("p", r.clone())
+        let small_k = preview_key("t", r.clone())
+        let bid = thumb_id(s, big_k.clone())
+        let sid = thumb_id(s, small_k.clone())
+        if bid != 0u64 || sid != 0u64 {
+            let use_id = if bid != 0u64 { bid } else { sid }
+            let key = if bid != 0u64 { big_k } else { small_k }
+            let (tw, tht) = thumb_dims(s, key)
+            let (dw, dh) = digup.fit_preview(tw.to_u64(), tht.to_u64(), 520.0f32, 300.0f32)
+            let img = zrowui_ui.image_view<Msg>(use_id, zrowui_ui.Style.new().width(dw).height(dh).border_radius(th.radius_sm).clip(true))
+            content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).padding(8.0f32).background_color(th.bg_input).border_radius(th.radius_md).border(1.0f32, th.border), [img]))
+        } else {
+            let note = if s.preview_error.len > 0u64 { "No preview: ${s.preview_error}" } else { "Rendering preview…" }
+            content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().height(220.0f32).flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).padding(8.0f32).background_color(th.bg_input).border_radius(th.radius_md).border(1.0f32, th.border), [zrowui_ui.muted_text<Msg>(th, note)]))
+        }
+    }
+    if r.excerpt.len > 0u64 {
+        content.push(zrowui_ui.text<Msg>(r.excerpt.clone(), zrowui_ui.Style.new().font_size(14.0f32).color(th.text_secondary).line_height(20.0f32).flex_shrink(0.0f32)))
+    }
+    let area_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32)
+    let scroll = zrowui_ui.scroll_area<Msg>(area_style, move content).with_id("detail-scroll")
+    let actions: Vec<zrowui_ui.View<Msg>> = [
+        zrowui_ui.primary_button<Msg>(th, "Open", .Open).with_test_id("open"),
+        zrowui_ui.secondary_button<Msg>(th, "Reveal in Finder", .Reveal).with_test_id("reveal"),
+    ]
+    let actions_row = zrowui_ui.row<Msg>(zrowui_ui.Style.new().gap(10.0f32).flex_shrink(0.0f32), move actions)
+    zrowui_ui.col<Msg>(card_st, [scroll, zrowui_ui.styled_divider<Msg>(th), actions_row])
+}
+
+fn info_line(th: zrowui_ui.Theme, label: str, value: str) -> zrowui_ui.View<Msg> {
+    let kids: Vec<zrowui_ui.View<Msg>> = [
+        zrowui_ui.text<Msg>(label, zrowui_ui.Style.new().font_size(11.0f32).bold().color(th.text_muted)),
+        zrowui_ui.text<Msg>(value, zrowui_ui.Style.new().font_size(13.0f32).color(th.text_primary)),
+    ]
+    zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().gap(3.0f32).flex_shrink(0.0f32), move kids)
+}
+
+fn info_modal(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
+    if !s.show_info {
+        return zrowui_ui.modal<Msg>(false, zrowui_ui.Style.new(), zrowui_ui.Style.new(), [])
+    }
+    let kids: Vec<zrowui_ui.View<Msg>> = [
+        zrowui_ui.card_title<Msg>(th, "Indexes and model"),
+        zrowui_ui.styled_divider<Msg>(th),
+        info_line(th, "Main index", s.db_path.clone()),
+        info_line(th, "Code index", s.code_path.clone()),
+        info_line(th, "Text model", s.model_path.clone()),
+        zrowui_ui.text<Msg>(s.model_note.clone(), zrowui_ui.Style.new().font_size(12.0f32).color(if s.model_ready { th.success } else { th.warning })),
+        zrowui_ui.muted_text<Msg>(th, "Set DIGUP_DB / DIGUP_MODELS to override. The text model stays loaded in the background worker for the life of the window."),
+        zrowui_ui.primary_button<Msg>(th, "Close", .CloseInfo).with_test_id("info-close"),
+    ]
+    let dialog = zrowui_ui.Style.new()
+        .width(560.0f32)
+        .padding(22.0f32)
+        .gap(12.0f32)
+        .background_color(th.bg_elevated)
+        .border(1.0f32, th.border_focus)
+        .border_radius(th.radius_lg)
+        .shadow(0.0f32, 16.0f32, 40.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 170u8))
+    let backdrop = zrowui_ui.Style.new().background_color(th.modal_backdrop)
+    zrowui_ui.modal<Msg>(true, backdrop, dialog, move kids).with_test_id("info-modal").on_dismiss(.CloseInfo)
+}
+
+fn main_view(s: State) -> zrowui_ui.View<Msg> {
+    let th = zrowui_ui.Theme.dark()
+    let page: Vec<zrowui_ui.View<Msg>> = []
+    // Header
+    let model_label = if s.model_ready { "model ready" } else if s.model_exists { "model loading" } else { "words only" }
+    let model_accent = if s.model_ready { th.success } else if s.model_exists { th.warning } else { th.text_muted }
+    let header_kids: Vec<zrowui_ui.View<Msg>> = [
+        zrowui_ui.heading<Msg>(th, "DigUp"),
+        zrowui_ui.muted_text<Msg>(th, "local multimodal search"),
+        zrowui_ui.spacer<Msg>(1.0f32),
+        zrowui_ui.styled_badge<Msg>(th, model_label, model_accent),
+        zrowui_ui.secondary_button<Msg>(th, "Info", .ToggleInfo).with_test_id("info"),
+    ]
+    page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), move header_kids))
+    // Search row
+    let input_style = zrowui_ui.Style.new()
+        .flex_grow(1.0f32)
+        .height(44.0f32)
+        .padding_xy(14.0f32, 10.0f32)
+        .background_color(th.bg_input)
+        .border(1.0f32, th.border)
+        .border_radius(th.radius_md)
+        .color(th.text_primary)
+        .font_size(15.0f32)
+        .focus_border(th.border_focus)
+    let input = zrowui_ui.text_field<Msg>("query", s.query.clone(), "Describe it: payment error screenshot  or  code: retry with backoff", input_style).on_change(.Query).on_submit(.Submit).autofocus()
+    let search_btn = zrowui_ui.primary_button<Msg>(th, "Search", .Submit).with_test_id("search")
+    page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), [input, search_btn]))
+    // Filters
+    let chips: Vec<zrowui_ui.View<Msg>> = [zrowui_ui.muted_text<Msg>(th, "Show:")]
+    chips.push(filter_chip(th, "All", "", s.kind_filter.clone()))
+    chips.push(filter_chip(th, "Doc", "doc", s.kind_filter.clone()))
+    chips.push(filter_chip(th, "Image", "image", s.kind_filter.clone()))
+    chips.push(filter_chip(th, "Audio", "audio", s.kind_filter.clone()))
+    chips.push(filter_chip(th, "Video", "video", s.kind_filter.clone()))
+    chips.push(filter_chip(th, "Code", "code", s.kind_filter.clone()))
+    page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(6.0f32), move chips))
+    // Body
+    let results = results_panel(th, s)
+    let detail = detail_view(th, s)
+    page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32).gap(14.0f32), [results, detail]))
+    // Footer: status on the left, result counter on the right
+    let status_style = zrowui_ui.Style.new().font_size(12.0f32).color(th.text_muted).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis()
+    let foot: Vec<zrowui_ui.View<Msg>> = [zrowui_ui.text<Msg>(s.status.clone(), status_style)]
+    if s.results.len() > 0u64 {
+        foot.push(zrowui_ui.muted_text<Msg>(th, "${visible_count(s)} shown / ${s.results.len()}"))
+    }
+    page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), move foot))
+    let page_view = zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).gap(12.0f32).padding(18.0f32), move page)
+        .on_key("ArrowDown", .Next)
+        .on_key("ArrowUp", .Prev)
+        .on_key("Escape", .CloseInfo)
+    let root: Vec<zrowui_ui.View<Msg>> = [page_view, info_modal(th, s)]
+    zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).background_color(th.bg_canvas), move root)
+}
+
+pub fn main() -> u8 {
+    provide { zrowui_ui.Native, zrowui_host.HostWakeC, zrowui_host.HostWake, std.sys.Host, std.tasks.PoolTasks, digup.MacMedia } {
+        let initial = initial_state()
+        let jobs: zrowui_lane.Lane<Job, Msg> = zrowui_lane.Lane.new()
+        let port = jobs.port
+        let rc = 1i32
+        scope {
+            let worker = fork { beside(port) }
+            rc = zrowui_ui.run_windows_jobs<State, Win, Msg, Job>(move initial, take_jobs, jobs)
+            worker.join_ok()
+        }
+        jobs.close()
+        if rc == 0i32 { 0u8 } else { 1u8 }
     }
 }

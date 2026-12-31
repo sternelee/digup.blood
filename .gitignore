@@ -9,3 +9,5 @@ models/
 .package*.blood-tmp-*
 .rpi
 *.tmp
+.shots/
+.blood/
