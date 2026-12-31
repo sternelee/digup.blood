@@ -103,11 +103,24 @@ test "the launcher renders with sample results and saves shots" {
         if msgs[0u64] is .Filter(v) { assert v == "image" } else { assert false }
         std.sys.Fs.make_dir_all(".shots") catch { _ => () }
         sess.save_png(".shots/digupui.png") catch { _ => { assert false } }
-        // Info modal shot.
-        st.show_info = true
+        // Settings modal shot: folders list + a missing model file.
+        st.show_settings = true
+        st.roots = ["/Users/me/Documents".clone(), "/Users/me/Pictures".clone(), "/Users/me/Code".clone()]
+        st.text_ok = true
+        st.mmproj_ok = false
+        st.index_note = "main: 128 files, 412 chunks, 300 embedded, skipped 4".clone()
         sess.mount(main_view(st))
         let _ = sess.step_frame() catch { _ => { assert false; return } }
-        sess.save_png(".shots/digupui-info.png") catch { _ => { assert false } }
+        sess.save_png(".shots/digupui-settings.png") catch { _ => { assert false } }
+        // Folder picker shot.
+        st.show_picker = true
+        st.picker_path = "/Users/me/Documents".clone()
+        st.picker_parent = "/Users/me".clone()
+        st.picker_dirs = ["/Users/me/Documents/Invoices".clone(), "/Users/me/Documents/Leases".clone(), "/Users/me/Documents/Reports".clone()]
+        st.picker_loading = false
+        sess.mount(main_view(st))
+        let _ = sess.step_frame() catch { _ => { assert false; return } }
+        sess.save_png(".shots/digupui-picker.png") catch { _ => { assert false } }
     }
 }
 
@@ -182,14 +195,76 @@ test "fresh Enter opens the selected result instead of searching again" {
     }
 }
 
-test "Escape closes info, clears the query, then asks to quit" {
-    let s = State { query: "invoice".clone(), results: sample_rows(), show_info: true, results_query: "invoice".clone() }
+test "Escape closes settings, clears the query, then asks to quit" {
+    let s = State { query: "invoice".clone(), results: sample_rows(), show_settings: true, results_query: "invoice".clone() }
     apply_msg(mut s, .Escape, zrowui_ui.UiEvent.empty())
-    assert !s.show_info && s.query == "invoice" && !s.want_quit
+    assert !s.show_settings && s.query == "invoice" && !s.want_quit
     apply_msg(mut s, .Escape, zrowui_ui.UiEvent.empty())
     assert s.query == "" && s.results.len() == 0u64 && !s.want_quit
     apply_msg(mut s, .Escape, zrowui_ui.UiEvent.empty())
     assert s.want_quit
+}
+
+test "settings folders add, remove, toggle code and queue a save" {
+    let s = State { settings_path: "/tmp/digup-gui-test.conf".clone() }
+    apply_msg(mut s, .ToggleSettings, zrowui_ui.UiEvent.empty())
+    assert s.show_settings
+    apply_msg(mut s, .OpenPicker, zrowui_ui.UiEvent.empty())
+    assert s.show_picker && s.outbox.len() == 1u64
+    if s.outbox[0u64] is .ListDirs { path, .. } { assert path.len() > 0u64 } else { assert false }
+    apply_msg(mut s, .DirListed { path: "/Users/me/Documents".clone(), dirs: ["/Users/me/Documents/A".clone()], parent: "/Users/me".clone(), error: "".clone() }, zrowui_ui.UiEvent.empty())
+    assert s.picker_dirs.len() == 1u64 && s.picker_parent == "/Users/me" && !s.picker_loading
+    s.picker_path = "/Users/me/Documents/A".clone()
+    apply_msg(mut s, .PickerChoose, zrowui_ui.UiEvent.empty())
+    assert !s.show_picker && s.roots.len() == 1u64 && s.roots[0u64] == "/Users/me/Documents/A"
+    // Duplicate folder is ignored; the save job is queued each time.
+    apply_msg(mut s, .OpenPicker, zrowui_ui.UiEvent.empty())
+    s.picker_path = "/Users/me/Documents/A".clone()
+    apply_msg(mut s, .PickerChoose, zrowui_ui.UiEvent.empty())
+    assert s.roots.len() == 1u64
+    apply_msg(mut s, .ToggleCodeIndex, zrowui_ui.UiEvent.empty())
+    assert s.code_index
+    apply_msg(mut s, .RemoveRoot(0u64), zrowui_ui.UiEvent.empty())
+    assert s.roots.len() == 0u64
+    let saves: u64 = 0u64
+    let last_code = false
+    for j in s.outbox.view_of() {
+        if j is .SaveSettings { code, .. } { saves += 1u64; last_code = code }
+    }
+    assert saves == 4u64 && last_code
+}
+
+test "download and indexing messages update the settings state" {
+    let s = State { query: "invoice".clone(), roots: ["/Users/me/Documents".clone()], db_path: "/tmp/digup-test-index.sqlite".clone(), settings_path: "".clone() }
+    apply_msg(mut s, .DownloadModels, zrowui_ui.UiEvent.empty())
+    assert s.downloading && s.outbox.len() == 1u64
+    apply_msg(mut s, .DownloadModels, zrowui_ui.UiEvent.empty())
+    assert s.outbox.len() == 1u64
+    apply_msg(mut s, .DownloadProgress { file: "embeddinggemma-2-Q8_0.gguf".clone(), got: 52428800u64, total: 309855456u64 }, zrowui_ui.UiEvent.empty())
+    assert s.download_got == 52428800u64 && s.download_total == 309855456u64
+    apply_msg(mut s, .DownloadDone { ok: true, note: "Models downloaded".clone(), text_ok: true, mmproj_ok: true }, zrowui_ui.UiEvent.empty())
+    assert !s.downloading && s.text_ok && s.mmproj_ok && s.download_note == "Models downloaded"
+    // Index now queues a job for the configured roots; IndexDone refreshes the search.
+    apply_msg(mut s, .StartIndex, zrowui_ui.UiEvent.empty())
+    assert s.indexing && s.status == "Indexing…"
+    if s.outbox[s.outbox.len() - 1u64] is .IndexAll { roots, also_code, .. } {
+        assert roots.len() == 1u64 && !also_code
+    } else {
+        assert false
+    }
+    apply_msg(mut s, .IndexDone { ok: true, note: "main: 3 files".clone() }, zrowui_ui.UiEvent.empty())
+    assert !s.indexing && s.index_note == "main: 3 files" && s.status == "Searching…"
+    assert s.outbox[s.outbox.len() - 1u64] is .Search { .. }
+}
+
+test "settings file round-trips roots and the code flag" {
+    provide { std.sys.Host } {
+        let path = "/tmp/digup-gui-settings-roundtrip.conf"
+        write_settings(path.clone(), ["/Users/me/Docs".clone(), "/Users/me/Pics".clone()], true)
+        let got = read_settings(path.clone())
+        assert got.roots.len() == 2u64 && got.roots[0u64] == "/Users/me/Docs" && got.roots[1u64] == "/Users/me/Pics" && got.code
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+    }
 }
 
 test "typing schedules a debounce alarm and clearing cancels it" {
@@ -203,4 +278,44 @@ test "typing schedules a debounce alarm and clearing cancels it" {
     assert s.results.len() == 4u64
     on_query(mut s, "".clone(), mut host)
     assert s.alarm_id == 0u64 && s.results.len() == 0u64 && s.results_query == ""
+}
+
+test "list_dirs lists visible subdirectories and the parent" {
+    provide { std.sys.Host } {
+        let root = "/tmp/digup-gui-listdirs-test"
+        let _ = try { std.sys.Fs.remove_tree(root.clone())?; true } catch { _ => false }
+        std.sys.Fs.make_dir_all("${root}/alpha")?
+        std.sys.Fs.make_dir_all("${root}/beta")?
+        std.sys.Fs.make_dir_all("${root}/.hidden")?
+        std.sys.Fs.write("${root}/file.txt", std.bytes.of_str("x"))?
+        let msg = list_dirs(root.clone())
+        if msg is .DirListed { path, dirs, parent, error } {
+            assert path == root && error == "" && parent == "/tmp"
+            assert dirs.len() == 2u64
+            assert dirs[0u64] == "${root}/alpha" && dirs[1u64] == "${root}/beta"
+        } else {
+            assert false
+        }
+        let missing = list_dirs("${root}/nope".clone())
+        if missing is .DirListed { error, .. } { assert error.len() > 0u64 } else { assert false }
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { _ => false }
+    }
+}
+
+test "index_stage indexes a folder into the main and code indexes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, digup.MacMedia } {
+        let root = "/tmp/digup-gui-index-stage-test"
+        let _ = try { std.sys.Fs.remove_tree(root.clone())?; true } catch { _ => false }
+        std.sys.Fs.make_dir_all("${root}/sub")?
+        std.sys.Fs.write("${root}/notes.md", std.bytes.of_str("invoice payment retry notes for the lease"))?
+        std.sys.Fs.write("${root}/sub/retry.py", std.bytes.of_str("def retry_with_backoff(n):\n    return n\n"))?
+        let db = "${root}/index.sqlite"
+        let (ok, note) = index_stage([root.clone()], false, db.clone(), "/tmp", "", "")
+        assert ok && note.contains("main:")
+        assert file_size(db.clone()) > 0u64
+        let (ok2, note2) = index_stage([root.clone()], true, "${root}/code.sqlite", "/tmp", "", "")
+        assert ok2 && note2.contains("code:")
+        assert file_size("${root}/code.sqlite") > 0u64
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { _ => false }
+    }
 }

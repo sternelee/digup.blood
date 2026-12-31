@@ -16,14 +16,34 @@ pub enum Msg {
     Prev,
     Open,
     Reveal,
-    ToggleInfo,
-    CloseInfo,
+    ToggleSettings,
+    CloseSettings,
     Escape,
     Filter(str),
     ModelLoaded { ok: bool, note: str },
     Results { seq: u64, rows: Vec<HitRow>, status: str },
     PreviewReady { key: str, w: u32, h: u32, rgba: Vec<u8> },
     PreviewFailed { key: str, note: str },
+    // Settings: search folders, folder picker and indexing.
+    ToggleCodeIndex,
+    RemoveRoot(u64),
+    OpenPicker,
+    ClosePicker,
+    PickerPath,
+    PickerGo,
+    PickerUp,
+    PickerEnter(u64),
+    PickerChoose,
+    DirListed { path: str, dirs: Vec<str>, parent: str, error: str },
+    StartIndex,
+    IndexProgress { note: str },
+    IndexDone { ok: bool, note: str },
+    // Settings: model download.
+    DownloadModels,
+    DownloadProgress { file: str, got: u64, total: u64 },
+    DownloadDone { ok: bool, note: str, text_ok: bool, mmproj_ok: bool },
+    ReloadModel,
+    RevealModels,
     Noop,
 }
 
@@ -50,6 +70,10 @@ pub enum Job {
     Search { seq: u64, text: str, is_code: bool, target: str },
     Preview { key: str, kind: str, path: str, loc: Option<f64>, max_pixel: u64 },
     Open { path: str, reveal: bool },
+    ListDirs { path: str },
+    SaveSettings { path: str, roots: Vec<str>, code: bool },
+    DownloadModels { text_path: str, mmproj_path: str },
+    IndexAll { roots: Vec<str>, also_code: bool, db_path: str, code_path: str, model_path: str, mmproj_path: str, home: str },
 }
 
 @derive(Copy, Eq, Show)
@@ -67,7 +91,6 @@ pub struct State {
     pub model_ready: bool = false,
     pub model_note: str = "",
     pub kind_filter: str = "",
-    pub show_info: bool = false,
     pub seq: u64 = 0u64,
     pub searching: bool = false,
     pub index_ok: bool = false,
@@ -83,7 +106,41 @@ pub struct State {
     pub results_query: str = "",
     pub alarm_id: u64 = 0u64,
     pub want_quit: bool = false,
+    // Settings page state.
+    pub show_settings: bool = false,
+    pub show_picker: bool = false,
+    pub settings_path: str = "",
+    pub home: str = "",
+    pub roots: Vec<str> = Vec.new<str>(),
+    pub code_index: bool = false,
+    pub indexing: bool = false,
+    pub index_note: str = "",
+    pub model_dir: str = "",
+    pub mmproj_path: str = "",
+    pub text_ok: bool = false,
+    pub mmproj_ok: bool = false,
+    pub downloading: bool = false,
+    pub download_file: str = "",
+    pub download_got: u64 = 0u64,
+    pub download_total: u64 = 0u64,
+    pub download_note: str = "",
+    pub picker_path: str = "",
+    pub picker_dirs: Vec<str> = Vec.new<str>(),
+    pub picker_parent: str = "",
+    pub picker_error: str = "",
+    pub picker_loading: bool = false,
 }
+
+// ---- Model files (ggml-org/embeddinggemma-2-GGUF @ pinned revision, same as DigUp) ----
+
+const MODEL_REPO: str = "ggml-org/embeddinggemma-2-GGUF"
+const MODEL_REV: str = "bfcd298762cc34d0357ece5ebdd31791a3a374d8"
+const TEXT_MODEL_NAME: str = "embeddinggemma-2-Q8_0.gguf"
+const MMPROJ_NAME: str = "mmproj-embeddinggemma-2-Q8_0.gguf"
+const TEXT_MODEL_BYTES: u64 = 309855456u64
+const MMPROJ_BYTES: u64 = 554821024u64
+
+pub struct GuiSettings { pub roots: Vec<str>, pub code: bool }
 
 // ---- Pure helpers ----
 
@@ -202,7 +259,7 @@ fn add_ask(mut s: State, ask: PreviewAsk) {
 /// Queues the missing preview requests: a large preview for the selected result and small
 /// thumbnails for the visible results (up to 64).
 fn sync_previews(mut s: State) {
-    let sel_ok = !s.show_info && s.selected < s.results.len() && matches_filter(s.results[s.selected], s.kind_filter.clone())
+    let sel_ok = !s.show_settings && !s.show_picker && s.selected < s.results.len() && matches_filter(s.results[s.selected], s.kind_filter.clone())
     let sel_ask: Option<PreviewAsk> = if sel_ok { preview_ask(s.results[s.selected].clone(), "p", 768u64) } else { .None }
     let want_big = if sel_ask is .Some(a) { a.key.clone() } else { "" }
     if want_big != s.big_key {
@@ -290,6 +347,142 @@ fn take_jobs(mut s: State) -> Vec<Job> {
     std.mem.replace<Vec<Job>>(mut s.outbox, [])
 }
 
+// ---- Settings helpers ----
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    match st {
+        .Some(v) => v.len,
+        .None => 0u64,
+    }
+}
+
+fn read_settings(path: str) -> GuiSettings needs { std.sys.Fs } {
+    let out = GuiSettings { roots: Vec.new<str>(), code: false }
+    let got: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    match got {
+        .Some(text) => {
+            for line in text.split("\n") {
+                let t = line.trim()
+                if t.len == 0u64 { continue }
+                if t.byte(0u64) == 35u8 { continue }
+                if t == "code=1" {
+                    out.code = true
+                } else if t.len > 5u64 {
+                    let pre: str = t[0u64..5u64].clone()
+                    if pre == "root=" {
+                        let r = t[5u64..t.len].trim().clone()
+                        if r.len > 0u64 { out.roots.push(r) }
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn write_settings(path: str, roots: Vec<str>, code: bool) needs { std.sys.Fs } {
+    let out: str = "# digup gui settings\n"
+    if code { out.push("code=1\n") } else { out.push("code=0\n") }
+    for r in roots.view_of() { out.push("root=${r}\n") }
+    let dir = digup.parent_dir(path.clone())
+    if dir.len > 0u64 { let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false } }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(out))?; true } catch { _ => false }
+}
+
+fn queue_save(mut s: State) {
+    if s.settings_path.len > 0u64 {
+        s.outbox.push(Job.SaveSettings { path: s.settings_path.clone(), roots: s.roots.clone(), code: s.code_index })
+    }
+}
+
+fn list_dirs(path: str) -> Msg needs { std.sys.Fs } {
+    let parent = digup.parent_dir(path.clone())
+    let parent_path = if parent.len == 0u64 { "/".clone() } else { parent.clone() }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(path.clone())?) } catch { _ => .None }
+    match entries {
+        .Some(es) => {
+            let dirs: Vec<str> = Vec.new<str>()
+            let sep = if path.len > 0u64 && path.byte(path.len - 1u64) == 47u8 { "" } else { "/" }
+            for e in es.view_of() {
+                if e.kind is .Dir {
+                    let n = e.name.clone()
+                    if n.len > 0u64 && n.byte(0u64) != 46u8 {
+                        dirs.push("${path}${sep}${n}")
+                    }
+                }
+            }
+            .DirListed { path: path.clone(), dirs: move dirs, parent: parent_path, error: "" }
+        },
+        .None => .DirListed { path: path.clone(), dirs: Vec.new<str>(), parent: parent_path, error: "Cannot read this folder".clone() },
+    }
+}
+
+/// Downloads one model file with curl, reporting progress while the partial file grows, then
+/// renames it into place after the byte count matches. Returns true when the file is present.
+fn fetch_model_file(name: str, path: str, expected: u64, lane: zrowui_lane.LaneWorker<Job, Msg>) -> bool needs { std.sys.Fs, std.sys.Process, zrowui_lane.LoopWake } {
+    if file_size(path.clone()) > 0u64 { return true }
+    let dir = digup.parent_dir(path.clone())
+    if dir.len > 0u64 { let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false } }
+    let partial = "${path}.partial"
+    let url = "https://huggingface.co/${MODEL_REPO}/resolve/${MODEL_REV}/${name}"
+    let cmd = std.sys.command("curl")
+    for a in ["-L", "--fail", "--silent", "--show-error", "--retry", "3", "--retry-delay", "2", "--connect-timeout", "30", "-C", "-", "-o", partial.clone(), url.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    let spawned: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch { _ => .None }
+    let child = match spawned { .Some(c) => c, .None => return false }
+    let last_got: u64 = 0u64
+    let exited = false
+    let exit_ok = false
+    let io_fail = false
+    loop {
+        let step: Option<Option<std.sys.Exit>> = try { .Some(child.wait_within(200_000_000u64)?) } catch { _ => .None }
+        match step {
+            .Some(.Some(exit)) => {
+                exit_ok = exit is std.sys.Exit.Code { code: 0u8 }
+                exited = true
+                break
+            },
+            .Some(.None) => {
+                let got = file_size(partial.clone())
+                if got != last_got {
+                    last_got = got
+                    lane.answer(.DownloadProgress { file: name.clone(), got: got, total: expected })
+                }
+            },
+            .None => { io_fail = true; break },
+        }
+    }
+    let closed: Option<std.sys.Output> = try { .Some(child.close()?) } catch { _ => .None }
+    if io_fail || !exited || !exit_ok { return false }
+    if file_size(partial.clone()) != expected { return false }
+    let moved = try { std.sys.Fs.rename(partial.clone(), path.clone())?; true } catch { _ => false }
+    if !moved { return false }
+    lane.answer(.DownloadProgress { file: name.clone(), got: expected, total: expected })
+    true
+}
+
+fn index_stage(roots: Vec<str>, code: bool, target: str, home: str, model_path: str, mmproj_path: str) -> (bool, str) needs { std.sys.Fs, std.tasks.Tasks, digup.MacMedia, std.sys.Process } {
+    let use_model = if file_size(model_path.clone()) > 0u64 { model_path.clone() } else { "".clone() }
+    let use_mmproj = if file_size(mmproj_path.clone()) > 0u64 { mmproj_path.clone() } else { "".clone() }
+    let opened: Option<bsqlite.Database> = try { .Some(digup.open_index(target.clone())?) } catch { _ => .None }
+    let db = match opened {
+        .Some(d) => d,
+        .None => return (false, "Could not open index at ${target}".clone()),
+    }
+    let options = digup.IndexOptions.new()
+    options.code = code
+    let stats: Option<digup.IndexStats> = try { .Some(digup.index_roots(mut db, roots.view_of(), options, home, use_model, use_mmproj)?) } catch { _ => .None }
+    bsqlite.Database.close(move db)
+    let label = if code { "code" } else { "main" }
+    match stats {
+        .Some(st) => (true, "${label}: ${st.indexed} files, ${st.chunks} chunks, ${st.embedded} embedded, skipped ${st.skipped}"),
+        .None => (false, "Indexing failed for ${target}".clone()),
+    }
+}
+
 // ---- Paths ----
 
 fn file_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -326,20 +519,35 @@ fn default_model() -> str needs { std.sys.Env } {
 }
 
 fn initial_state() -> State needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "."
     let db = default_db()
     let code = code_db(db.clone())
     let model = default_model()
-    let mok = file_exists(model.clone())
+    let model_dir = digup.parent_dir(model.clone())
+    let mmproj = if model_dir.len > 0u64 { "${model_dir}/${MMPROJ_NAME}" } else { MMPROJ_NAME.clone() }
+    let settings_path = "${home}/.digup/gui.conf"
+    let cfg = read_settings(settings_path.clone())
+    let text_ok = file_size(model.clone()) > 0u64
+    let mmproj_ok = file_size(mmproj.clone()) > 0u64
+    let mok = text_ok
     let iok = file_exists(db.clone())
     let s = State {
         db_path: db.clone(),
         code_path: code.clone(),
         model_path: model.clone(),
+        model_dir: model_dir.clone(),
+        mmproj_path: mmproj.clone(),
+        text_ok: text_ok,
+        mmproj_ok: mmproj_ok,
+        settings_path: settings_path,
+        home: home,
+        roots: cfg.roots,
+        code_index: cfg.code,
         model_exists: mok,
         model_ready: false,
-        model_note: if mok { "Text model loading…" } else { "Text model missing — words only" },
+        model_note: if mok { "Text model loading…" } else { "Text model missing — download it in Settings".clone() },
         index_ok: iok,
-        status: if iok { "Type to search files, screenshots, sounds or code".clone() } else { "No index at ${db} — run: digup index <folder> --db ${db}".clone() },
+        status: if iok { "Type to search files, screenshots, sounds or code".clone() } else { "No index yet — add folders in Settings and press Index now".clone() },
     }
     if mok { s.outbox.push(Job.LoadModel { path: model.clone() }) }
     s
@@ -503,6 +711,61 @@ fn beside(port: std.sync.Channel<zrowui_lane.LaneWorker<Job, Msg>>) needs { std.
                 open_path(path, reveal)
                 lane.answer(.Noop)
             },
+            .ListDirs { path } => {
+                lane.answer(list_dirs(path))
+            },
+            .SaveSettings { path, roots, code } => {
+                write_settings(path, roots, code)
+                lane.answer(.Noop)
+            },
+            .DownloadModels { text_path, mmproj_path } => {
+                let ok = true
+                let note = "Models ready".clone()
+                if file_size(text_path.clone()) == 0u64 {
+                    if !fetch_model_file(TEXT_MODEL_NAME.clone(), text_path.clone(), TEXT_MODEL_BYTES, lane) {
+                        ok = false
+                        note = "Download failed for ${TEXT_MODEL_NAME}".clone()
+                    }
+                }
+                if ok && file_size(mmproj_path.clone()) == 0u64 {
+                    if !fetch_model_file(MMPROJ_NAME.clone(), mmproj_path.clone(), MMPROJ_BYTES, lane) {
+                        ok = false
+                        note = "Download failed for ${MMPROJ_NAME}".clone()
+                    }
+                }
+                let text_ok = file_size(text_path.clone()) > 0u64
+                let mmproj_ok = file_size(mmproj_path.clone()) > 0u64
+                if ok {
+                    note = "Models downloaded".clone()
+                    if !model_ready && text_ok {
+                        let loaded: Option<digup.Gguf> = try { .Some(digup.load_gguf(text_path.clone())?) } catch { _ => .None }
+                        match loaded {
+                            .Some(g) => {
+                                let c = digup.build_weight_cache(g)
+                                model_g = .Some(g)
+                                model_c = .Some(c)
+                                model_ready = true
+                                model_present = true
+                                lane.answer(.ModelLoaded { ok: true, note: "Text model ready · resident".clone() })
+                            },
+                            .None => { note = "Models downloaded but the text model could not be loaded".clone() },
+                        }
+                    }
+                }
+                lane.answer(.DownloadDone { ok: ok, note: note.clone(), text_ok: text_ok, mmproj_ok: mmproj_ok })
+            },
+            .IndexAll { roots, also_code, db_path, code_path, model_path, mmproj_path, home } => {
+                lane.answer(.IndexProgress { note: "Indexing main index…".clone() })
+                let (ok1, note1) = index_stage(roots.clone(), false, db_path, home.clone(), model_path.clone(), mmproj_path.clone())
+                let ok = ok1
+                let note = note1
+                if ok && also_code {
+                    lane.answer(.IndexProgress { note: "Indexing code index…".clone() })
+                    let (ok2, note2) = index_stage(roots.clone(), true, code_path, home, model_path, mmproj_path)
+                    if ok2 { note = "${note} · ${note2}" } else { ok = false; note = "${note} · ${note2}" }
+                }
+                lane.answer(.IndexDone { ok: ok, note: note.clone() })
+            },
         }
     }
 }
@@ -541,11 +804,19 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
                 s.outbox.push(Job.Open { path: s.results[s.selected].path.clone(), reveal: true })
             }
         },
-        .ToggleInfo => { s.show_info = !s.show_info }
-        .CloseInfo => { s.show_info = false }
+        .ToggleSettings => {
+            s.show_settings = !s.show_settings
+            if !s.show_settings { s.show_picker = false }
+        },
+        .CloseSettings => {
+            s.show_settings = false
+            s.show_picker = false
+        },
         .Escape => {
-            if s.show_info {
-                s.show_info = false
+            if s.show_picker {
+                s.show_picker = false
+            } else if s.show_settings {
+                s.show_settings = false
             } else if s.query.len > 0u64 {
                 s.query = ""
                 clear_results(mut s)
@@ -562,6 +833,7 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
         .ModelLoaded { ok, note } => {
             s.model_ready = ok
             s.model_note = note.clone()
+            if ok { s.text_ok = true }
         },
         .Results { seq, rows, status } => {
             if seq == s.seq {
@@ -579,6 +851,120 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
         .PreviewFailed { key, note } => {
             if !vec_has_str(s.no_preview, key.clone()) { s.no_preview.push(key.clone()) }
             if key == s.big_key { s.preview_error = note.clone() }
+        },
+        .ToggleCodeIndex => {
+            s.code_index = !s.code_index
+            queue_save(mut s)
+        },
+        .RemoveRoot(i) => {
+            if i < s.roots.len() {
+                let _ = try { let _ = s.roots.remove(i)?; true } catch { _ => false }
+                s.index_note = "Removed folder".clone()
+                queue_save(mut s)
+            }
+        },
+        .OpenPicker => {
+            s.show_picker = true
+            s.picker_loading = true
+            s.picker_error = ""
+            s.picker_dirs = Vec.new<str>()
+            s.picker_parent = ""
+            let start = if s.roots.len() > 0u64 { s.roots[s.roots.len() - 1u64].clone() } else if s.home.len() > 0u64 { s.home.clone() } else { "/".clone() }
+            s.picker_path = start.clone()
+            s.outbox.push(Job.ListDirs { path: start })
+        },
+        .ClosePicker => { s.show_picker = false; s.picker_error = "" },
+        .PickerPath => { s.picker_path = ev.value.clone() },
+        .PickerGo => {
+            let p = s.picker_path.trim().clone()
+            s.picker_path = p.clone()
+            s.picker_loading = true
+            s.picker_error = ""
+            s.outbox.push(Job.ListDirs { path: p })
+        },
+        .PickerUp => {
+            if s.picker_parent.len > 0u64 {
+                s.picker_path = s.picker_parent.clone()
+                s.picker_loading = true
+                s.picker_error = ""
+                s.outbox.push(Job.ListDirs { path: s.picker_path.clone() })
+            }
+        },
+        .PickerEnter(i) => {
+            if i < s.picker_dirs.len() {
+                s.picker_path = s.picker_dirs[i].clone()
+                s.picker_loading = true
+                s.picker_error = ""
+                s.outbox.push(Job.ListDirs { path: s.picker_path.clone() })
+            }
+        },
+        .PickerChoose => {
+            let p = s.picker_path.trim().clone()
+            if p.len > 0u64 {
+                if !vec_has_str(s.roots, p.clone()) { s.roots.push(p.clone()) }
+                s.index_note = "Added ${p} — press Index now to index it.".clone()
+            }
+            s.show_picker = false
+            s.picker_error = ""
+            queue_save(mut s)
+        },
+        .DirListed { path, dirs, parent, error } => {
+            if s.show_picker {
+                s.picker_path = path
+                s.picker_dirs = move dirs
+                s.picker_parent = parent
+                s.picker_error = error
+                s.picker_loading = false
+            }
+        },
+        .StartIndex => {
+            if !s.indexing {
+                if s.roots.len() == 0u64 {
+                    s.index_note = "Add a folder first".clone()
+                } else {
+                    s.indexing = true
+                    s.index_note = "Starting…".clone()
+                    s.status = "Indexing…".clone()
+                    s.outbox.push(Job.IndexAll { roots: s.roots.clone(), also_code: s.code_index, db_path: s.db_path.clone(), code_path: s.code_path.clone(), model_path: s.model_path.clone(), mmproj_path: s.mmproj_path.clone(), home: s.home.clone() })
+                }
+            }
+        },
+        .IndexProgress { note } => { s.index_note = note.clone() },
+        .IndexDone { ok, note } => {
+            s.indexing = false
+            s.index_note = note.clone()
+            s.status = note.clone()
+            if ok { s.index_ok = true }
+            if s.query.trim().len > 0u64 { start_search(mut s) }
+        },
+        .DownloadModels => {
+            if !s.downloading {
+                s.downloading = true
+                s.download_file = ""
+                s.download_got = 0u64
+                s.download_total = 0u64
+                s.download_note = ""
+                s.outbox.push(Job.DownloadModels { text_path: s.model_path.clone(), mmproj_path: s.mmproj_path.clone() })
+            }
+        },
+        .DownloadProgress { file, got, total } => {
+            s.download_file = file.clone()
+            s.download_got = got
+            s.download_total = total
+        },
+        .DownloadDone { ok, note, text_ok, mmproj_ok } => {
+            s.downloading = false
+            s.download_note = note.clone()
+            s.text_ok = text_ok
+            s.mmproj_ok = mmproj_ok
+            s.status = if ok { "Models downloaded".clone() } else { note.clone() }
+        },
+        .ReloadModel => {
+            s.model_note = "Text model loading…".clone()
+            s.outbox.push(Job.LoadModel { path: s.model_path.clone() })
+        },
+        .RevealModels => {
+            s.outbox.push(Job.Open { path: s.model_dir.clone(), reveal: true })
         },
         .Noop => (),
     }
@@ -839,36 +1225,131 @@ fn info_line(th: zrowui_ui.Theme, label: str, value: str) -> zrowui_ui.View<Msg>
     zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().gap(3.0f32).flex_shrink(0.0f32), move kids)
 }
 
-fn info_modal(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
-    if !s.show_info {
+fn section_label(th: zrowui_ui.Theme, text: str) -> zrowui_ui.View<Msg> {
+    zrowui_ui.text<Msg>(text, zrowui_ui.Style.new().font_size(11.0f32).bold().color(th.text_muted).flex_shrink(0.0f32))
+}
+
+fn model_file_row(th: zrowui_ui.Theme, label: str, detail: str, ok: bool) -> zrowui_ui.View<Msg> {
+    let badge = zrowui_ui.styled_badge<Msg>(th, if ok { "installed" } else { "missing" }, if ok { th.success } else { th.warning })
+    let name = zrowui_ui.text<Msg>(label, zrowui_ui.Style.new().font_size(12.5f32).color(th.text_primary).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis())
+    let det = zrowui_ui.text<Msg>(detail, zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted).flex_shrink(0.0f32))
+    zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), [name, det, badge])
+}
+
+fn settings_modal(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
+    if !s.show_settings {
         return zrowui_ui.modal<Msg>(false, zrowui_ui.Style.new(), zrowui_ui.Style.new(), [])
     }
-    let kids: Vec<zrowui_ui.View<Msg>> = [
-        zrowui_ui.card_title<Msg>(th, "Indexes and model"),
-        zrowui_ui.styled_divider<Msg>(th),
-        info_line(th, "Main index", s.db_path.clone()),
-        info_line(th, "Code index", s.code_path.clone()),
-        info_line(th, "Text model", s.model_path.clone()),
-        zrowui_ui.text<Msg>(s.model_note.clone(), zrowui_ui.Style.new().font_size(12.0f32).color(if s.model_ready { th.success } else { th.warning })),
-        zrowui_ui.muted_text<Msg>(th, "Set DIGUP_DB / DIGUP_MODELS to override. The text model stays loaded in the background worker for the life of the window."),
-        zrowui_ui.primary_button<Msg>(th, "Close", .CloseInfo).with_test_id("info-close"),
+    let content: Vec<zrowui_ui.View<Msg>> = []
+    // Search folders.
+    content.push(section_label(th, "Search folders"))
+    if s.roots.len() == 0u64 {
+        content.push(zrowui_ui.muted_text<Msg>(th, "No folders yet. Add the folders DigUp should index and search."))
+    } else {
+        let root_rows: Vec<zrowui_ui.View<Msg>> = []
+        let i: u64 = 0u64
+        while i < s.roots.len() {
+            let pth = zrowui_ui.text<Msg>(s.roots[i].clone(), zrowui_ui.Style.new().font_size(12.5f32).color(th.text_primary).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis())
+            let rm = zrowui_ui.ghost_button<Msg>(th, "Remove", .RemoveRoot(i)).with_test_id("remove-root-${i}")
+            root_rows.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32).padding_xy(8.0f32, 4.0f32).background_color(th.bg_input).border_radius(8.0f32), [pth, rm]))
+            i += 1u64
+        }
+        let list_h = if s.roots.len() > 3u64 { 134.0f32 } else { s.roots.len().to_f32() * 46.0f32 }
+        let area = zrowui_ui.Style.new().height(list_h).flex_shrink(0.0f32).clip(true)
+        content.push(zrowui_ui.scroll_area<Msg>(area, move root_rows).with_id("roots-scroll"))
+    }
+    let folder_btns: Vec<zrowui_ui.View<Msg>> = [
+        zrowui_ui.secondary_button<Msg>(th, "Add folder…", .OpenPicker).with_test_id("add-folder"),
+        zrowui_ui.primary_button<Msg>(th, if s.indexing { "Indexing…" } else { "Index now" }, .StartIndex).with_test_id("index-now").with_disabled(s.indexing),
+        zrowui_ui.secondary_button<Msg>(th, if s.code_index { "Code index: on" } else { "Code index: off" }, .ToggleCodeIndex).with_test_id("toggle-code"),
     ]
-    let dialog = zrowui_ui.Style.new()
-        .width(520.0f32)
-        .padding(20.0f32)
-        .gap(12.0f32)
-        .background_color(th.bg_elevated)
-        .border(1.0f32, th.border_focus)
-        .border_radius(th.radius_lg)
-        .shadow(0.0f32, 16.0f32, 40.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 170u8))
+    content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), move folder_btns))
+    let inote = if s.indexing { "Indexing… ${s.index_note}" } else if s.index_note.len > 0u64 { s.index_note.clone() } else { "Folders are indexed into ${s.db_path}" }
+    content.push(zrowui_ui.text<Msg>(inote, zrowui_ui.Style.new().font_size(11.5f32).color(if s.indexing { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(2u32)))
+    content.push(zrowui_ui.styled_divider<Msg>(th))
+    // Model files and download.
+    content.push(section_label(th, "Model"))
+    content.push(info_line(th, "Model folder", s.model_dir.clone()))
+    content.push(model_file_row(th, "Text model · embeddinggemma-2-Q8_0.gguf", "310 MB", s.text_ok))
+    content.push(model_file_row(th, "Vision + audio · mmproj-embeddinggemma-2-Q8_0.gguf", "555 MB", s.mmproj_ok))
+    let model_btns: Vec<zrowui_ui.View<Msg>> = []
+    if !s.text_ok || !s.mmproj_ok {
+        model_btns.push(zrowui_ui.primary_button<Msg>(th, if s.downloading { "Downloading…" } else { "Download models" }, .DownloadModels).with_test_id("download-models").with_disabled(s.downloading))
+    }
+    model_btns.push(zrowui_ui.secondary_button<Msg>(th, "Reload model", .ReloadModel).with_test_id("reload-model"))
+    model_btns.push(zrowui_ui.secondary_button<Msg>(th, "Reveal models", .RevealModels).with_test_id("reveal-models"))
+    content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), move model_btns))
+    let dnote = if s.downloading {
+        let pct = if s.download_total > 0u64 { (s.download_got.to_f64() * 100.0f64 / s.download_total.to_f64()).to_u64() } else { 0u64 }
+        let fname = if s.download_file.len > 0u64 { s.download_file.clone() } else { "model".clone() }
+        "Downloading ${fname} · ${pct}% (${s.download_got / 1048576u64} / ${s.download_total / 1048576u64} MB)"
+    } else if s.download_note.len > 0u64 { s.download_note.clone() } else { s.model_note.clone() }
+    content.push(zrowui_ui.text<Msg>(dnote, zrowui_ui.Style.new().font_size(11.5f32).color(if s.downloading { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(2u32)))
+    content.push(zrowui_ui.styled_divider<Msg>(th))
+    // Index paths.
+    content.push(section_label(th, "Index paths"))
+    content.push(info_line(th, "Main index", s.db_path.clone()))
+    content.push(info_line(th, "Code index", s.code_path.clone()))
+    content.push(zrowui_ui.muted_text<Msg>(th, "Set DIGUP_DB / DIGUP_MODELS to override. The text model stays loaded in the background worker for the life of the window."))
+    let header_kids: Vec<zrowui_ui.View<Msg>> = [
+        zrowui_ui.card_title<Msg>(th, "Settings"),
+        zrowui_ui.spacer<Msg>(1.0f32),
+        zrowui_ui.secondary_button<Msg>(th, "Done", .CloseSettings).with_test_id("settings-close"),
+    ]
+    let header = zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), move header_kids)
+    let area_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32).gap(8.0f32)
+    let scroll = zrowui_ui.scroll_area<Msg>(area_style, move content).with_id("settings-scroll")
+    let kids: Vec<zrowui_ui.View<Msg>> = [header, zrowui_ui.styled_divider<Msg>(th), scroll]
+    let dialog = zrowui_ui.Style.new().flex_col().width(680.0f32).height(520.0f32).padding(20.0f32).gap(10.0f32).background_color(th.bg_elevated).border(1.0f32, th.border_focus).border_radius(th.radius_lg).shadow(0.0f32, 16.0f32, 40.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 170u8))
     let backdrop = zrowui_ui.Style.new().background_color(th.modal_backdrop)
-    zrowui_ui.modal<Msg>(true, backdrop, dialog, move kids).with_test_id("info-modal").on_dismiss(.CloseInfo)
+    zrowui_ui.modal<Msg>(true, backdrop, dialog, move kids).with_test_id("settings-modal").on_dismiss(.CloseSettings)
+}
+
+fn picker_modal(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
+    if !s.show_picker {
+        return zrowui_ui.modal<Msg>(false, zrowui_ui.Style.new(), zrowui_ui.Style.new(), [])
+    }
+    let path_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).height(36.0f32).padding_xy(10.0f32, 7.0f32).background_color(th.bg_input).border(1.0f32, th.border).border_radius(8.0f32).color(th.text_primary).font_size(13.0f32).focus_border(th.border_focus)
+    let path_field = zrowui_ui.text_field<Msg>("picker_path", s.picker_path.clone(), "/path/to/folder", path_style).on_change(.PickerPath).on_submit(.PickerGo).autofocus()
+    let go = zrowui_ui.secondary_button<Msg>(th, "Go", .PickerGo).with_test_id("picker-go")
+    let up = zrowui_ui.secondary_button<Msg>(th, "Up", .PickerUp).with_test_id("picker-up")
+    let path_row = zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), [path_field, go, up])
+    let note = if s.picker_loading { "Reading folder…".clone() } else if s.picker_error.len > 0u64 { s.picker_error.clone() } else { "Pick a subfolder, or add the current folder.".clone() }
+    let dir_rows: Vec<zrowui_ui.View<Msg>> = []
+    let i: u64 = 0u64
+    while i < s.picker_dirs.len() {
+        let nm = digup.base_name(s.picker_dirs[i].clone())
+        let label = zrowui_ui.text<Msg>("▸  ${nm}", zrowui_ui.Style.new().font_size(13.0f32).color(th.text_primary).flex_grow(1.0f32).max_lines(1u32).ellipsis())
+        let row_st = zrowui_ui.Style.new().flex_row().align_items(.Center).gap(8.0f32).padding_xy(10.0f32, 7.0f32).border_radius(8.0f32).background_color(th.bg_surface).hover_bg(th.bg_elevated).cursor(.Pointer).flex_shrink(0.0f32)
+        dir_rows.push(zrowui_ui.row<Msg>(row_st, [label]).with_id("dir-${i}").on_click(.PickerEnter(i)))
+        i += 1u64
+    }
+    if s.picker_dirs.len() == 0u64 && !s.picker_loading && s.picker_error.len == 0u64 {
+        dir_rows.push(zrowui_ui.muted_text<Msg>(th, "No subfolders here."))
+    }
+    let area = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32)
+    let list = zrowui_ui.scroll_area<Msg>(area, move dir_rows).with_id("picker-scroll")
+    let footer_kids: Vec<zrowui_ui.View<Msg>> = [
+        zrowui_ui.primary_button<Msg>(th, "Add this folder", .PickerChoose).with_test_id("picker-choose"),
+        zrowui_ui.secondary_button<Msg>(th, "Cancel", .ClosePicker).with_test_id("picker-cancel"),
+    ]
+    let footer = zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), move footer_kids)
+    let header_kids: Vec<zrowui_ui.View<Msg>> = [
+        zrowui_ui.card_title<Msg>(th, "Add a folder"),
+        zrowui_ui.spacer<Msg>(1.0f32),
+        zrowui_ui.secondary_button<Msg>(th, "Cancel", .ClosePicker).with_test_id("picker-cancel-top"),
+    ]
+    let header = zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), move header_kids)
+    let kids: Vec<zrowui_ui.View<Msg>> = [header, path_row, zrowui_ui.text<Msg>(note, zrowui_ui.Style.new().font_size(11.5f32).color(if s.picker_error.len > 0u64 { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(1u32).ellipsis()), list, footer]
+    let dialog = zrowui_ui.Style.new().flex_col().width(620.0f32).height(430.0f32).padding(20.0f32).gap(10.0f32).background_color(th.bg_elevated).border(1.0f32, th.border_focus).border_radius(th.radius_lg).shadow(0.0f32, 16.0f32, 40.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 170u8))
+    let backdrop = zrowui_ui.Style.new().background_color(th.modal_backdrop)
+    zrowui_ui.modal<Msg>(true, backdrop, dialog, move kids).with_test_id("picker-modal").on_dismiss(.ClosePicker)
 }
 
 fn main_view(s: State) -> zrowui_ui.View<Msg> {
     let th = zrowui_ui.Theme.dark()
     let page: Vec<zrowui_ui.View<Msg>> = []
-    // Command bar: brand mark + wordmark + search field + model status + Info.
+    // Command bar: brand mark + wordmark + search field + model status + Settings.
     let brand_mark = zrowui_ui.col<Msg>(zrowui_ui.Style.new().size(28.0f32, 28.0f32).flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).background_color(th.primary).border_radius(8.0f32), [
         zrowui_ui.text<Msg>("D", zrowui_ui.Style.new().font_size(15.0f32).bold().color(zrowui_ui.rgb(255u8, 255u8, 255u8))),
     ])
@@ -891,7 +1372,7 @@ fn main_view(s: State) -> zrowui_ui.View<Msg> {
     let model_dot = zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().size(8.0f32, 8.0f32).flex_shrink(0.0f32).border_radius(4.0f32).background_color(model_accent), [])
     let model_text = zrowui_ui.text<Msg>(model_label, zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted))
     let model_row = zrowui_ui.row<Msg>(zrowui_ui.Style.new().align_items(.Center).gap(6.0f32).flex_shrink(0.0f32), [model_dot, model_text])
-    let info_btn = zrowui_ui.secondary_button<Msg>(th, "Info", .ToggleInfo).with_test_id("info")
+    let settings_btn = zrowui_ui.secondary_button<Msg>(th, "Settings", .ToggleSettings).with_test_id("settings")
     let bar_style = zrowui_ui.Style.new()
         .flex_row()
         .align_items(.Center)
@@ -903,7 +1384,7 @@ fn main_view(s: State) -> zrowui_ui.View<Msg> {
         .border(1.0f32, th.border_focus)
         .border_radius(14.0f32)
         .shadow(0.0f32, 8.0f32, 22.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 90u8))
-    page.push(zrowui_ui.row<Msg>(bar_style, [brand_mark, brand_name, bar_sep, input, model_row, info_btn]))
+    page.push(zrowui_ui.row<Msg>(bar_style, [brand_mark, brand_name, bar_sep, input, model_row, settings_btn]))
     // Scope chips.
     let chips: Vec<zrowui_ui.View<Msg>> = [
         filter_chip(th, "All", "", s.kind_filter.clone()),
@@ -924,16 +1405,20 @@ fn main_view(s: State) -> zrowui_ui.View<Msg> {
     if s.results.len() > 0u64 {
         foot.push(zrowui_ui.text<Msg>("${visible_count(s)} / ${s.results.len()}", zrowui_ui.Style.new().font_size(11.5f32).color(th.text_muted)))
     }
-    foot.push(zrowui_ui.text<Msg>("↑↓ navigate   ↵ open   ⌘↩ reveal   esc clear", zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted).flex_shrink(0.0f32)))
+    foot.push(zrowui_ui.text<Msg>("↑↓ navigate   ↵ open   ⌘↩ reveal   ⌘, settings", zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted).flex_shrink(0.0f32)))
     page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), move foot))
     let page_view = zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).gap(10.0f32).padding(14.0f32), move page)
-        .on_key("ArrowDown", .Next)
-        .on_key("ArrowUp", .Prev)
-        .on_key("Enter", .Submit)
-        .on_key("Meta+Enter", .Reveal)
-        .on_key("Escape", .Escape)
-        .on_key("Meta+I", .ToggleInfo)
-    let root: Vec<zrowui_ui.View<Msg>> = [page_view, info_modal(th, s)]
+    if !s.show_settings && !s.show_picker {
+        page_view = page_view
+            .on_key("ArrowDown", .Next)
+            .on_key("ArrowUp", .Prev)
+            .on_key("Enter", .Submit)
+            .on_key("Meta+Enter", .Reveal)
+            .on_key("Escape", .Escape)
+            .on_key("Meta+,", .ToggleSettings)
+    }
+    let overlay = if s.show_picker { picker_modal(th, s) } else if s.show_settings { settings_modal(th, s) } else { zrowui_ui.modal<Msg>(false, zrowui_ui.Style.new(), zrowui_ui.Style.new(), []) }
+    let root: Vec<zrowui_ui.View<Msg>> = [page_view, overlay]
     zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).background_color(th.bg_canvas), move root)
 }
 

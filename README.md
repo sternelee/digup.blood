@@ -53,16 +53,16 @@ Core engine CLI with text embeddings and hybrid search:
   Notebooks (`.ipynb`) are read via a light JSON scan of code/markdown cell sources.
 - **Native GUI** (`digupui`, built with the [zrowui](https://github.com/StringNick/zrowui)
   framework, `zrowui_ui` 0.4.0): a Raycast-style launcher for local files in a compact
-  920x580 window — one command bar (brand mark + search field + model-status dot + Info),
+  920x580 window — one command bar (brand mark + search field + model-status dot + Settings),
   debounced live search as you type (140 ms), kind scope chips, a keyboard-driven result list
   with thumbnails and kind badges, a preview/detail pane with Open / Reveal in Finder, and a
-  footer with status, count and shortcut hints. Slow work runs beside the interface on a
-  `zrowui_lane` worker: the EmbeddingGemma 2 text model + dequantized f32 cache are loaded
-  once and stay resident in the worker for the life of the window (~70 ms/query in release
-  after load), and previews render there too through `src/preview.blood` (images/screenshots
-  downscale, PDF matched page, video frame at the matched second). The UI thread uploads
-  returned RGBA8 via `AppSession.upload_image_rgba` into `image_view` nodes for 128 px row
-  thumbnails and a 768 px detail preview (cached by kind/path/loc).
+  footer with status, count and shortcut hints. A Settings page manages the folders DigUp
+  indexes (in-app folder browser, remove, Index now, optional code index) and the models
+  (installed/missing status, one-click download of the two pinned Hugging Face Q8_0 files with
+  progress, reload, reveal). Slow work runs beside the interface on a `zrowui_lane` worker:
+  the EmbeddingGemma 2 text model + dequantized f32 cache are loaded once and stay resident
+  in the worker for the life of the window (~70 ms/query in release after load), and previews
+  render there too through `src/preview.blood`.
 
 ### EmbeddingGemma 2 text model (ported, verified)
 
@@ -210,10 +210,8 @@ Not yet ported (large architectural work):
 (`zrowui_ui`, `zrowui_lane`, `zrowui_host`, pinned in `package.lock`). The window is a
 declarative `Windows<Win, Msg>` state:
 
-- **Command bar**: brand mark + `DigUp` wordmark, the search field (autofocused, placeholder
-  "Search files, screenshots, sounds or code: retry with backoff"), a model-status dot
-  (`model ready` / `model loading` / `words only`) and an `Info` button opening a modal with
-  the main/code index paths, model path and model note.
+- **Command bar**: brand mark + `DigUp` wordmark, the search field (autofocused), a model-status
+  dot (`model ready` / `model loading` / `words only`) and a `Settings` button (`Meta+,`).
 - **Live search**: typing schedules a 140 ms debounce alarm on the host desk (`Desk.after`);
   when it fires the query is embedded and searched without pressing a button. Previous
   results stay visible until the new ones arrive; results are applied only when their
@@ -226,13 +224,37 @@ declarative `Windows<Win, Msg>` state:
   filtered-out rows; click selects.
 - **Preview pane**: hero preview image fitted to 460x190 (or a "Rendering preview…" / error
   placeholder), then name + kind badge, path, meta, divider, excerpt and `Open` /
-  `Reveal in Finder` actions. Non-previewable kinds (doc/code/audio) show the text card.
+  `Reveal in Finder` actions.
 - **Keyboard**: `Enter` opens the highlighted result when the list is fresh for the query,
   otherwise forces an immediate search; `Meta+Enter` reveals it in Finder; `ArrowUp` /
-  `ArrowDown` move the selection; `Escape` closes the Info modal, then clears the query, then
-  quits; `Meta+I` toggles Info. The footer shows status text, `N / M` count and shortcut hints.
+  `ArrowDown` move the selection; `Escape` closes the folder picker, then Settings, then
+  clears the query, then quits; `Meta+,` toggles Settings. The footer shows status text,
+  `N / M` count and shortcut hints.
 - **States**: empty launcher prompt ("Search your files"), "Searching…", "No matches for
   <query>", and a "Preview" empty state.
+
+### Settings page
+
+The Settings modal (`Settings` button or `Meta+,`) has three sections:
+
+- **Search folders**: the list of directories to index, persisted in `~/.digup/gui.conf`
+  (`root=...` lines plus `code=0|1`). `Add folder…` opens an in-app folder picker modal with
+  an editable path field (`Go` / Enter), `Up`, a scrollable list of visible subdirectories,
+  and `Add this folder`. Each folder row has `Remove`. `Index now` queues an indexing job for
+  all folders into the main index (and, when `Code index: on`, a second pass into
+  `code.sqlite`); the note line shows stage progress and the final counts, and the current
+  query is refreshed when indexing finishes.
+- **Model**: shows the model folder and the status of the two files DigUp uses
+  (`embeddinggemma-2-Q8_0.gguf` 310 MB, `mmproj-embeddinggemma-2-Q8_0.gguf` 555 MB) as
+  `installed` / `missing` badges. `Download models` fetches the missing files from
+  `ggml-org/embeddinggemma-2-GGUF` at the pinned revision `bfcd2987…` with `curl -C -` (resumable
+  `.partial` files, size-verified rename) and reports byte progress; the downloaded text model
+  is loaded into the resident worker automatically. `Reload model` re-runs the loader and
+  `Reveal models` opens the model folder in Finder.
+- **Index paths**: main and code index locations, with a note about `DIGUP_DB` /
+  `DIGUP_MODELS`.
+
+### Background worker
 
 `State` updates through messages (`apply_msg`); work that can wait is sent as `Job`s to a
 `zrowui_lane.Lane<Job, Msg>` worker (`beside`):
@@ -249,7 +271,9 @@ declarative `Windows<Win, Msg>` state:
   `ffmpeg_video_frame`). Returned RGBA8 bytes arrive as `PreviewReady`; `settle` uploads them
   with `AppSession.upload_image_rgba` into cached `Thumb` ids by kind/path/loc (128 px row
   thumbnails, 768 px detail preview), deduplicating requests and remembering failed keys.
-- **Open / Reveal** run `open` / `open -R` on the worker (`std.sys.Process`).
+- **Settings jobs**: `ListDirs` (folder picker), `SaveSettings` (`~/.digup/gui.conf`),
+  `DownloadModels` (curl + progress answers), `IndexAll` (`digup.index_roots` for main and
+  optional code index). `Open` / `Reveal` run `open` / `open -R`.
 
 ```sh
 blood build --release digupui.main -o digup-gui   # ~12 MB
@@ -262,9 +286,11 @@ for their transitive packages in `package.blood`. The GUI still links the same
 `native/macos_media.m` bridge and process capability as the CLI.
 
 `blood test` includes headless zrowui tests (`src/digupui_tests.blood`) that drive the update
-logic (filters, debounce alarm, fresh-Enter open, Escape flow, preview request dedupe), render
-the launcher and Info modal through `AppSession` + `Headless` into `.shots/digupui.png` and
-`.shots/digupui-info.png`. Setting `DIGUP_GUI_TEST_DB` to an indexed SQLite file also runs an
+logic (filters, debounce alarm, fresh-Enter open, Escape flow, preview request dedupe,
+settings/folder/picker/model-download/indexing state, settings file round-trip, directory
+listing and index-stage smoke), render the launcher, Settings and folder picker through
+`AppSession` + `Headless` into `.shots/digupui.png`, `.shots/digupui-settings.png` and
+`.shots/digupui-picker.png`. Setting `DIGUP_GUI_TEST_DB` to an indexed SQLite file also runs an
 end-to-end worker test (model load, hybrid search, preview render).
 
 ## Build and test
@@ -274,7 +300,7 @@ The package requires Blood 0.0.28 (declared as `toolchain: "0.0.28"` in `package
 
 ```sh
 blood check
-blood test                       # 64 tests incl. headless zrowui render/update tests
+blood test                       # 69 tests incl. headless zrowui render/update tests
 blood build --release digup.main -o digup                 # CLI
 blood build --release gemmatool.main -o gemmatool         # dev tool
 blood build --release digupui.main -o digup-gui           # zrowui GUI (~12 MB)
@@ -282,7 +308,7 @@ blood build --release digupui.main -o digup-gui           # zrowui GUI (~12 MB)
 
 `package.lock` pins `bsqlite`, `image`, `pdf`, `flac`, `svg` and zrowui packages to resolvable
 commits; run `blood pkg lock` after changing `package.blood`. `blood test` writes the rendered
-launcher to `.shots/digupui.png` and `.shots/digupui-info.png` (ignored by git).
+launcher, Settings and folder picker to `.shots/digupui.png`, `.shots/digupui-settings.png` and `.shots/digupui-picker.png` (ignored by git).
 
 ## Layout
 
