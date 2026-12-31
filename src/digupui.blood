@@ -1039,19 +1039,234 @@ impl zrowui_ui.Windows<Win, Msg> for State {
     }
 }
 
-// ---- Views ----
+// ---- Views (Blood palette · pixel-art · flowing blood) ----
+
+/// Blood's warm near-black ground, bone ink and crimson accents, with square pixel corners.
+fn blood_theme() -> zrowui_ui.Theme {
+    let ground = zrowui_ui.hex(0x0a0a0au32)
+    let surface = zrowui_ui.hex(0x131211u32)
+    let surface2 = zrowui_ui.hex(0x1c1918u32)
+    let input = zrowui_ui.hex(0x0f0e0eu32)
+    let rule = zrowui_ui.hex(0x222120u32)
+    let red = zrowui_ui.hex(0xdc1f3au32)
+    let red_hot = zrowui_ui.hex(0xff4258u32)
+    let red_press = zrowui_ui.hex(0xa3122au32)
+    let ink = zrowui_ui.hex(0xf4f2eeu32)
+    let body = zrowui_ui.hex(0xc9c6c0u32)
+    let muted = zrowui_ui.hex(0x94918bu32)
+    zrowui_ui.Theme {
+        bg_canvas: ground,
+        bg_surface: surface,
+        bg_elevated: surface2,
+        bg_input: input,
+        border: rule,
+        border_focus: red_hot,
+        text_primary: ink,
+        text_secondary: body,
+        text_muted: muted,
+        primary: red,
+        primary_hover: red_hot,
+        primary_press: red_press,
+        secondary: surface2,
+        secondary_hover: rule,
+        secondary_press: ground,
+        danger: red_hot,
+        danger_hover: zrowui_ui.hex(0xff6b7du32),
+        danger_press: red,
+        success: zrowui_ui.hex(0x79c08au32),
+        warning: zrowui_ui.hex(0xe0a63au32),
+        badge_bg: zrowui_ui.hex(0x2a0d13u32),
+        modal_backdrop: zrowui_ui.rgba(0u8, 0u8, 0u8, 196u8),
+        terminal_bg: ground,
+        terminal_fg: red_hot,
+        radius_sm: 0.0f32,
+        radius_md: 0.0f32,
+        radius_lg: 0.0f32,
+    }
+}
+
+fn kind_label(k: str) -> str {
+    if k == "image" { return "IMAGE" }
+    if k == "video" { return "VIDEO" }
+    if k == "audio" { return "AUDIO" }
+    if k == "code" { return "CODE" }
+    "DOC"
+}
+
+fn kind_role(k: str) -> u8 {
+    if k == "audio" { return 1u8 }
+    if k == "video" { return 2u8 }
+    if k == "image" { return 0u8 }
+    if k == "code" { return 0u8 }
+    3u8
+}
+
+/// Square pixel button: 0 primary (blood red), 1 secondary (dark rule), 2 ghost.
+fn pixel_button(th: zrowui_ui.Theme, label: str, kind: u8, move msg: Msg) -> zrowui_ui.View<Msg> {
+    let st = if kind == 0u8 {
+        zrowui_ui.Style.new()
+            .height(32.0f32)
+            .padding_xy(14.0f32, 5.0f32)
+            .border_radius(0.0f32)
+            .background_color(th.primary)
+            .border(1.0f32, th.primary_hover)
+            .color(zrowui_ui.rgb(255u8, 244u8, 240u8))
+            .font_size(11.0f32)
+            .mono()
+            .bold()
+            .letter_spacing(0.8f32)
+            .hover_bg(th.primary_hover)
+            .press_bg(th.primary_press)
+            .focus_border(th.text_primary)
+    } else if kind == 1u8 {
+        zrowui_ui.Style.new()
+            .height(32.0f32)
+            .padding_xy(12.0f32, 5.0f32)
+            .border_radius(0.0f32)
+            .background_color(th.secondary)
+            .border(1.0f32, th.border)
+            .color(th.text_secondary)
+            .font_size(11.0f32)
+            .mono()
+            .bold()
+            .letter_spacing(0.5f32)
+            .hover_bg(th.secondary_hover)
+            .press_bg(th.secondary_press)
+            .focus_border(th.border_focus)
+    } else {
+        zrowui_ui.Style.new()
+            .height(26.0f32)
+            .padding_xy(9.0f32, 3.0f32)
+            .border_radius(0.0f32)
+            .background_color(zrowui_ui.with_alpha(th.bg_surface, 0u8))
+            .border(1.0f32, zrowui_ui.with_alpha(th.border, 0u8))
+            .color(th.text_muted)
+            .font_size(10.0f32)
+            .mono()
+            .bold()
+            .letter_spacing(0.5f32)
+            .hover_bg(th.secondary_hover)
+            .press_bg(th.secondary_press)
+            .focus_border(th.border_focus)
+    }
+    zrowui_ui.button<Msg>(label, st, move msg)
+}
+
+/// Pixel badge with a role accent: 0 blood red, 1 green, 2 amber, 3 muted.
+fn pixel_badge(th: zrowui_ui.Theme, label: str, role: u8) -> zrowui_ui.View<Msg> {
+    let accent = if role == 0u8 { th.primary_hover } else if role == 1u8 { th.success } else if role == 2u8 { th.warning } else { th.text_muted }
+    let st = zrowui_ui.Style.new()
+        .padding_xy(5.0f32, 1.0f32)
+        .border_radius(0.0f32)
+        .background_color(zrowui_ui.with_alpha(accent, 28u8))
+        .border(1.0f32, zrowui_ui.with_alpha(accent, 160u8))
+        .color(accent)
+        .font_size(9.0f32)
+        .mono()
+        .bold()
+        .letter_spacing(0.7f32)
+    zrowui_ui.text<Msg>(label, st)
+}
+
+/// A 7x7 pixel blood drop with a wet highlight and a heartbeat opacity pulse.
+fn pixel_drop(th: zrowui_ui.Theme, cell: f32, beat: bool) -> zrowui_ui.View<Msg> {
+    let red = th.primary
+    let deep = zrowui_ui.hex(0x8f1226u32)
+    let wet = zrowui_ui.hex(0xff8a98u32)
+    let clear = zrowui_ui.with_alpha(red, 0u8)
+    let pattern: [str; 7] = ["...#...", "..###..", "..#H#..", ".#####.", "##H####", "#######", ".#ddd#."]
+    let rows: Vec<zrowui_ui.View<Msg>> = []
+    let ry: u64 = 0u64
+    while ry < 7u64 {
+        let pat = pattern[ry]
+        let cells: Vec<zrowui_ui.View<Msg>> = []
+        let cx: u64 = 0u64
+        while cx < 7u64 {
+            let ch = pat.byte(cx)
+            let c = if ch == 35u8 { red } else if ch == 100u8 { deep } else if ch == 72u8 { wet } else { clear }
+            cells.push(zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().size(cell, cell).background_color(c), []))
+            cx += 1u64
+        }
+        rows.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().height(cell).gap(0.0f32), move cells))
+        ry += 1u64
+    }
+    let v = zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().width(cell * 7.0f32).height(cell * 7.0f32).flex_shrink(0.0f32), move rows)
+    if beat {
+        let kf = zrowui_ui.Keyframes.new(1600u32).easing(.EaseInOut).repeat(.Infinite)
+            .stop(zrowui_ui.KeyframeStop.at(0.0f32).opacity(1.0f32))
+            .stop(zrowui_ui.KeyframeStop.at(0.12f32).opacity(0.66f32))
+            .stop(zrowui_ui.KeyframeStop.at(0.24f32).opacity(1.0f32))
+            .stop(zrowui_ui.KeyframeStop.at(0.42f32).opacity(0.82f32))
+            .stop(zrowui_ui.KeyframeStop.at(1.0f32).opacity(1.0f32))
+        return v.with_keyframes(move kf)
+    }
+    v
+}
+
+/// A strip of pixel cells whose crimson brightness travels along the row via staggered infinite
+/// keyframes — the pixel-art "blood flow" vein.
+fn blood_flow_strip(th: zrowui_ui.Theme, count: u64, reverse: bool, duration_ms: u32, height: f32) -> zrowui_ui.View<Msg> {
+    let deep = zrowui_ui.hex(0x4a0c16u32)
+    let red = th.primary
+    let hot = th.primary_hover
+    let cells: Vec<zrowui_ui.View<Msg>> = []
+    let step = if duration_ms / (count.to_u32() * 2u32) < 8u32 { 8u32 } else { duration_ms / (count.to_u32() * 2u32) }
+    let i: u64 = 0u64
+    while i < count {
+        let idx = if reverse { count - 1u64 - i } else { i }
+        let kf = zrowui_ui.Keyframes.new(duration_ms).easing(.EaseInOut).repeat(.Infinite).stagger(idx.to_u32(), step)
+            .stop(zrowui_ui.KeyframeStop.at(0.0f32).bg(deep))
+            .stop(zrowui_ui.KeyframeStop.at(0.32f32).bg(red))
+            .stop(zrowui_ui.KeyframeStop.at(0.5f32).bg(hot))
+            .stop(zrowui_ui.KeyframeStop.at(0.68f32).bg(red))
+            .stop(zrowui_ui.KeyframeStop.at(1.0f32).bg(deep))
+        cells.push(zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().flex_grow(1.0f32).height(height).background_color(deep), []).with_keyframes(move kf))
+        i += 1u64
+    }
+    zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_row().height(height).gap(1.0f32).flex_shrink(0.0f32), move cells)
+}
+
+/// Pixel dither rule: alternating 2 pt blocks.
+fn dither_line(th: zrowui_ui.Theme) -> zrowui_ui.View<Msg> {
+    let clear = zrowui_ui.with_alpha(th.border, 0u8)
+    let cells: Vec<zrowui_ui.View<Msg>> = []
+    let i: u64 = 0u64
+    while i < 60u64 {
+        let c = if i % 2u64 == 0u64 { th.border } else { clear }
+        cells.push(zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().flex_grow(1.0f32).height(2.0f32).background_color(c), []))
+        i += 1u64
+    }
+    zrowui_ui.row<Msg>(zrowui_ui.Style.new().height(2.0f32).gap(2.0f32).flex_shrink(0.0f32), move cells)
+}
+
+/// Pixel progress bar: 40 square cells, filled in crimson.
+fn pixel_progress(th: zrowui_ui.Theme, pct: u64) -> zrowui_ui.View<Msg> {
+    let filled = if pct > 100u64 { 40u64 } else { (pct * 40u64) / 100u64 }
+    let cells: Vec<zrowui_ui.View<Msg>> = []
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let c = if i < filled { th.primary_hover } else { th.border }
+        cells.push(zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().flex_grow(1.0f32).height(6.0f32).background_color(c), []))
+        i += 1u64
+    }
+    zrowui_ui.row<Msg>(zrowui_ui.Style.new().height(6.0f32).gap(2.0f32).flex_shrink(0.0f32), move cells)
+}
 
 fn filter_chip(th: zrowui_ui.Theme, label: str, value: str, current: str) -> zrowui_ui.View<Msg> {
     let active = current == value
     let st = zrowui_ui.Style.new()
         .height(26.0f32)
-        .padding_xy(10.0f32, 3.0f32)
-        .border_radius(13.0f32)
-        .border(1.0f32, if active { zrowui_ui.with_alpha(th.border_focus, 180u8) } else { zrowui_ui.with_alpha(th.border, 0u8) })
+        .padding_xy(11.0f32, 3.0f32)
+        .border_radius(0.0f32)
+        .border(1.0f32, if active { th.primary_hover } else { zrowui_ui.with_alpha(th.border, 0u8) })
         .background_color(if active { zrowui_ui.with_alpha(th.primary, 46u8) } else { zrowui_ui.with_alpha(th.bg_surface, 0u8) })
-        .color(if active { th.text_primary } else { th.text_secondary })
-        .font_size(11.5f32)
-        .hover_bg(zrowui_ui.with_alpha(th.bg_elevated, 200u8))
+        .color(if active { th.text_primary } else { th.text_muted })
+        .font_size(10.5f32)
+        .mono()
+        .bold()
+        .letter_spacing(0.9f32)
+        .hover_bg(th.secondary_hover)
+        .press_bg(th.secondary_press)
         .focus_border(th.border_focus)
     zrowui_ui.button<Msg>(label, st, .Filter(value.clone())).with_test_id("filter-${value}")
 }
@@ -1061,29 +1276,35 @@ fn result_row(th: zrowui_ui.Theme, r: HitRow, idx: u64, selected: bool, thumb: u
         "image" => th.primary,
         "audio" => th.success,
         "video" => th.warning,
-        "code" => th.border_focus,
-        _ => th.text_secondary,
+        "code" => th.primary_hover,
+        _ => th.text_muted,
     }
     let kids: Vec<zrowui_ui.View<Msg>> = []
     if selected {
-        kids.push(zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().width(3.0f32).height(30.0f32).flex_shrink(0.0f32).border_radius(2.0f32).background_color(th.border_focus), []))
+        let deep = zrowui_ui.hex(0x3a0a12u32)
+        let kf = zrowui_ui.Keyframes.new(1100u32).easing(.EaseInOut).repeat(.Infinite)
+            .stop(zrowui_ui.KeyframeStop.at(0.0f32).bg(deep))
+            .stop(zrowui_ui.KeyframeStop.at(0.22f32).bg(th.primary))
+            .stop(zrowui_ui.KeyframeStop.at(0.38f32).bg(th.primary_hover))
+            .stop(zrowui_ui.KeyframeStop.at(0.6f32).bg(th.primary))
+            .stop(zrowui_ui.KeyframeStop.at(1.0f32).bg(deep))
+        kids.push(zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().width(3.0f32).height(30.0f32).flex_shrink(0.0f32).background_color(deep), []).with_keyframes(move kf))
     }
     if thumb != 0u64 {
-        kids.push(zrowui_ui.image_view<Msg>(thumb, zrowui_ui.Style.new().size(40.0f32, 40.0f32).flex_shrink(0.0f32).border_radius(6.0f32).clip(true).background_color(th.bg_input)))
+        kids.push(zrowui_ui.image_view<Msg>(thumb, zrowui_ui.Style.new().size(40.0f32, 40.0f32).flex_shrink(0.0f32).border(1.0f32, th.border).clip(true).background_color(th.bg_input)))
     } else {
-        kids.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().size(40.0f32, 40.0f32).flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).background_color(th.bg_input).border_radius(6.0f32), [
-            zrowui_ui.text<Msg>(kind_glyph(r.kind_key.clone()), zrowui_ui.Style.new().font_size(9.5f32).bold().color(th.text_muted)),
-        ]))
+        let glyph = zrowui_ui.text<Msg>(kind_glyph(r.kind_key.clone()), zrowui_ui.Style.new().font_size(8.5f32).mono().bold().color(accent))
+        kids.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().size(40.0f32, 40.0f32).flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).background_color(th.bg_input).border(1.0f32, zrowui_ui.with_alpha(accent, 130u8)), [glyph]))
     }
-    let name = zrowui_ui.text<Msg>(r.name.clone(), zrowui_ui.Style.new().font_size(13.5f32).bold().color(th.text_primary).flex_grow(1.0f32).max_lines(1u32).ellipsis())
-    let badge = zrowui_ui.styled_badge<Msg>(th, r.kind_key.clone(), accent)
+    let name = zrowui_ui.text<Msg>(r.name.clone(), zrowui_ui.Style.new().font_size(12.5f32).mono().bold().color(th.text_primary).flex_grow(1.0f32).max_lines(1u32).ellipsis())
+    let badge = pixel_badge(th, kind_label(r.kind_key.clone()), kind_role(r.kind_key.clone()))
     let title_row = zrowui_ui.row<Msg>(zrowui_ui.Style.new().align_items(.Center).gap(6.0f32).flex_grow(1.0f32), [name, badge])
     let texts: Vec<zrowui_ui.View<Msg>> = [title_row]
     if r.meta.len > 0u64 {
-        texts.push(zrowui_ui.text<Msg>(r.meta.clone(), zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted).max_lines(1u32).ellipsis()))
+        texts.push(zrowui_ui.text<Msg>(r.meta.clone(), zrowui_ui.Style.new().font_size(10.0f32).mono().color(th.text_muted).max_lines(1u32).ellipsis()))
     }
     if r.excerpt.len > 0u64 {
-        texts.push(zrowui_ui.text<Msg>(r.excerpt.clone(), zrowui_ui.Style.new().font_size(11.5f32).color(th.text_secondary).max_lines(1u32).ellipsis()))
+        texts.push(zrowui_ui.text<Msg>(r.excerpt.clone(), zrowui_ui.Style.new().font_size(10.5f32).mono().color(th.text_secondary).max_lines(1u32).ellipsis()))
     }
     kids.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).gap(2.0f32), move texts))
     let row_st = zrowui_ui.Style.new()
@@ -1091,10 +1312,10 @@ fn result_row(th: zrowui_ui.Theme, r: HitRow, idx: u64, selected: bool, thumb: u
         .align_items(.Center)
         .gap(9.0f32)
         .padding(7.0f32)
-        .border_radius(9.0f32)
-        .background_color(if selected { zrowui_ui.with_alpha(th.primary, 34u8) } else { zrowui_ui.with_alpha(th.bg_surface, 0u8) })
-        .border(1.0f32, if selected { zrowui_ui.with_alpha(th.border_focus, 150u8) } else { zrowui_ui.with_alpha(th.border, 0u8) })
-        .hover_bg(zrowui_ui.with_alpha(th.bg_elevated, 220u8))
+        .border_radius(0.0f32)
+        .background_color(if selected { zrowui_ui.with_alpha(th.primary, 26u8) } else { zrowui_ui.with_alpha(th.bg_surface, 0u8) })
+        .border(1.0f32, if selected { zrowui_ui.with_alpha(th.primary_hover, 150u8) } else { zrowui_ui.with_alpha(th.border, 0u8) })
+        .hover_bg(th.secondary_hover)
         .cursor(.Pointer)
         .flex_shrink(0.0f32)
     zrowui_ui.row<Msg>(row_st, move kids).with_id("row-${idx}").on_click(.Select(idx))
@@ -1104,22 +1325,20 @@ fn results_panel(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
     let rows: Vec<zrowui_ui.View<Msg>> = []
     if visible_count(s) == 0u64 {
         let q = s.query.trim()
-        let title = if q.len == 0u64 { "Search your files" } else if s.searching { "Searching…" } else { "No matches for ${q}" }
+        let title = if q.len == 0u64 { "SEARCH YOUR FILES" } else if s.searching { "SEARCHING…" } else { "NO MATCHES" }
         let hint = if q.len == 0u64 {
             "Files, screenshots, photos, audio, video and code from your index — start typing."
         } else if s.searching {
             "Ranking matches from the index."
         } else {
-            "Try fewer words, another kind, or check the index path in Info."
+            "Try fewer words, another kind, or check the index path in Settings."
         }
         let empty_kids: Vec<zrowui_ui.View<Msg>> = [
-            zrowui_ui.col<Msg>(zrowui_ui.Style.new().size(38.0f32, 38.0f32).align_items(.Center).justify_content(.Center).background_color(zrowui_ui.with_alpha(th.primary, 46u8)).border_radius(10.0f32), [
-                zrowui_ui.text<Msg>("⌕", zrowui_ui.Style.new().font_size(20.0f32).bold().color(th.border_focus)),
-            ]),
-            zrowui_ui.card_title<Msg>(th, title),
-            zrowui_ui.text<Msg>(hint, zrowui_ui.Style.new().font_size(12.0f32).color(th.text_muted).text_align(.Center).max_lines(3u32)),
+            pixel_drop(th, 6.0f32, true),
+            zrowui_ui.text<Msg>(title, zrowui_ui.Style.new().font_size(14.0f32).mono().bold().color(th.text_primary).letter_spacing(1.2f32)),
+            zrowui_ui.text<Msg>(hint, zrowui_ui.Style.new().font_size(11.0f32).mono().color(th.text_muted).text_align(.Center).max_lines(3u32)),
         ]
-        rows.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().padding(20.0f32).align_items(.Center).justify_content(.Center).gap(8.0f32), move empty_kids))
+        rows.push(zrowui_ui.col<Msg>(zrowui_ui.Style.new().padding(20.0f32).align_items(.Center).justify_content(.Center).gap(10.0f32), move empty_kids))
     } else {
         let n = s.results.len()
         let i: u64 = 0u64
@@ -1142,7 +1361,7 @@ fn results_panel(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
         .gap(4.0f32)
         .background_color(th.bg_surface)
         .border(1.0f32, th.border)
-        .border_radius(th.radius_lg)
+        .border_radius(0.0f32)
         .clip(true)
     zrowui_ui.col<Msg>(panel_st, [scroll])
 }
@@ -1157,26 +1376,24 @@ fn detail_view(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
         .padding(14.0f32)
         .background_color(th.bg_surface)
         .border(1.0f32, th.border)
-        .border_radius(th.radius_lg)
+        .border_radius(0.0f32)
         .clip(true)
     let valid = s.selected < s.results.len() && matches_filter(s.results[s.selected], s.kind_filter.clone())
     if !valid {
         let empty_kids: Vec<zrowui_ui.View<Msg>> = [
-            zrowui_ui.col<Msg>(zrowui_ui.Style.new().size(42.0f32, 42.0f32).align_items(.Center).justify_content(.Center).background_color(th.bg_input).border_radius(10.0f32), [
-                zrowui_ui.text<Msg>("◎", zrowui_ui.Style.new().font_size(20.0f32).color(th.text_muted)),
-            ]),
-            zrowui_ui.text<Msg>("Preview", zrowui_ui.Style.new().font_size(18.0f32).bold().color(th.text_primary)),
-            zrowui_ui.muted_text<Msg>(th, "Select a result to preview it here."),
+            pixel_drop(th, 7.0f32, true),
+            zrowui_ui.text<Msg>("PREVIEW", zrowui_ui.Style.new().font_size(15.0f32).mono().bold().color(th.text_primary).letter_spacing(1.4f32)),
+            zrowui_ui.text<Msg>("Select a result to preview it here.", zrowui_ui.Style.new().font_size(11.0f32).mono().color(th.text_muted)),
         ]
-        return zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).align_items(.Center).justify_content(.Center).gap(8.0f32).padding(14.0f32).background_color(th.bg_surface).border(1.0f32, th.border).border_radius(th.radius_lg).clip(true), move empty_kids)
+        return zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).align_items(.Center).justify_content(.Center).gap(10.0f32).padding(14.0f32).background_color(th.bg_surface).border(1.0f32, th.border).border_radius(0.0f32).clip(true), move empty_kids)
     }
     let r = s.results[s.selected].clone()
     let accent = match r.kind_key {
         "image" => th.primary,
         "audio" => th.success,
         "video" => th.warning,
-        "code" => th.border_focus,
-        _ => th.text_secondary,
+        "code" => th.primary_hover,
+        _ => th.text_muted,
     }
     let content: Vec<zrowui_ui.View<Msg>> = []
     if previewable(r.file_kind.clone()) {
@@ -1189,50 +1406,55 @@ fn detail_view(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
             let key = if bid != 0u64 { big_k } else { small_k }
             let (tw, tht) = thumb_dims(s, key)
             let (dw, dh) = digup.fit_preview(tw.to_u64(), tht.to_u64(), 460.0f32, 190.0f32)
-            let img = zrowui_ui.image_view<Msg>(use_id, zrowui_ui.Style.new().width(dw).height(dh).border_radius(th.radius_sm).clip(true))
-            content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).padding(8.0f32).background_color(th.bg_input).border_radius(th.radius_md).border(1.0f32, th.border), [img]))
+            let img = zrowui_ui.image_view<Msg>(use_id, zrowui_ui.Style.new().width(dw).height(dh).clip(true))
+            content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).padding(8.0f32).background_color(th.bg_input).border(1.0f32, th.border), [img]))
         } else {
             let note = if s.preview_error.len > 0u64 { "No preview: ${s.preview_error}" } else { "Rendering preview…" }
-            content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().height(170.0f32).flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).padding(8.0f32).background_color(th.bg_input).border_radius(th.radius_md).border(1.0f32, th.border), [zrowui_ui.muted_text<Msg>(th, note)]))
+            content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().height(170.0f32).flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).padding(8.0f32).background_color(th.bg_input).border(1.0f32, th.border), [zrowui_ui.text<Msg>(note, zrowui_ui.Style.new().font_size(11.0f32).mono().color(th.text_muted))]))
         }
     }
-    let title_name = zrowui_ui.text<Msg>(r.name.clone(), zrowui_ui.Style.new().font_size(19.0f32).bold().color(th.text_primary).flex_grow(1.0f32).flex_shrink(1.0f32).max_lines(2u32).ellipsis())
-    let title_badge = zrowui_ui.styled_badge<Msg>(th, r.kind_key.clone(), accent)
+    let title_name = zrowui_ui.text<Msg>(r.name.clone(), zrowui_ui.Style.new().font_size(17.0f32).mono().bold().color(th.text_primary).flex_grow(1.0f32).flex_shrink(1.0f32).max_lines(2u32).ellipsis())
+    let title_badge = pixel_badge(th, kind_label(r.kind_key.clone()), kind_role(r.kind_key.clone()))
     content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().align_items(.Center).gap(8.0f32).flex_shrink(0.0f32), [title_name, title_badge]))
-    content.push(zrowui_ui.text<Msg>(r.path.clone(), zrowui_ui.Style.new().font_size(11.5f32).color(th.text_muted).flex_shrink(0.0f32).max_lines(2u32)))
+    content.push(zrowui_ui.text<Msg>(r.path.clone(), zrowui_ui.Style.new().font_size(10.5f32).mono().color(th.text_muted).flex_shrink(0.0f32).max_lines(2u32)))
     if r.meta.len > 0u64 {
-        content.push(zrowui_ui.text<Msg>(r.meta.clone(), zrowui_ui.Style.new().font_size(12.0f32).color(th.text_muted).flex_shrink(0.0f32).max_lines(1u32).ellipsis()))
+        content.push(zrowui_ui.text<Msg>(r.meta.clone(), zrowui_ui.Style.new().font_size(11.0f32).mono().color(th.text_muted).flex_shrink(0.0f32).max_lines(1u32).ellipsis()))
     }
     if r.excerpt.len > 0u64 {
-        content.push(zrowui_ui.styled_divider<Msg>(th))
-        content.push(zrowui_ui.text<Msg>(r.excerpt.clone(), zrowui_ui.Style.new().font_size(13.5f32).color(th.text_secondary).line_height(19.0f32).flex_shrink(0.0f32)))
+        content.push(dither_line(th))
+        content.push(zrowui_ui.text<Msg>(r.excerpt.clone(), zrowui_ui.Style.new().font_size(12.0f32).mono().color(th.text_secondary).line_height(18.0f32).flex_shrink(0.0f32)))
     }
     let area_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32)
     let scroll = zrowui_ui.scroll_area<Msg>(area_style, move content).with_id("detail-scroll")
     let actions: Vec<zrowui_ui.View<Msg>> = [
-        zrowui_ui.primary_button<Msg>(th, "Open", .Open).with_test_id("open"),
-        zrowui_ui.secondary_button<Msg>(th, "Reveal in Finder", .Reveal).with_test_id("reveal"),
+        pixel_button(th, "OPEN", 0u8, .Open).with_test_id("open"),
+        pixel_button(th, "REVEAL", 1u8, .Reveal).with_test_id("reveal"),
+        zrowui_ui.spacer<Msg>(1.0f32),
+        zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().size(8.0f32, 8.0f32).background_color(accent), []),
     ]
     let actions_row = zrowui_ui.row<Msg>(zrowui_ui.Style.new().gap(8.0f32).align_items(.Center).flex_shrink(0.0f32), move actions)
-    zrowui_ui.col<Msg>(card_st, [scroll, zrowui_ui.styled_divider<Msg>(th), actions_row])
+    zrowui_ui.col<Msg>(card_st, [scroll, dither_line(th), actions_row])
 }
 
 fn info_line(th: zrowui_ui.Theme, label: str, value: str) -> zrowui_ui.View<Msg> {
     let kids: Vec<zrowui_ui.View<Msg>> = [
-        zrowui_ui.text<Msg>(label, zrowui_ui.Style.new().font_size(11.0f32).bold().color(th.text_muted)),
-        zrowui_ui.text<Msg>(value, zrowui_ui.Style.new().font_size(13.0f32).color(th.text_primary)),
+        zrowui_ui.text<Msg>(label, zrowui_ui.Style.new().font_size(10.0f32).mono().bold().color(th.text_muted).letter_spacing(0.8f32)),
+        zrowui_ui.text<Msg>(value, zrowui_ui.Style.new().font_size(11.5f32).mono().color(th.text_primary).max_lines(2u32)),
     ]
     zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().gap(3.0f32).flex_shrink(0.0f32), move kids)
 }
 
 fn section_label(th: zrowui_ui.Theme, text: str) -> zrowui_ui.View<Msg> {
-    zrowui_ui.text<Msg>(text, zrowui_ui.Style.new().font_size(11.0f32).bold().color(th.text_muted).flex_shrink(0.0f32))
+    zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(7.0f32), [
+        zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().size(8.0f32, 8.0f32).flex_shrink(0.0f32).background_color(th.primary), []),
+        zrowui_ui.text<Msg>(text, zrowui_ui.Style.new().font_size(10.5f32).mono().bold().color(th.text_primary).letter_spacing(1.2f32)),
+    ])
 }
 
 fn model_file_row(th: zrowui_ui.Theme, label: str, detail: str, ok: bool) -> zrowui_ui.View<Msg> {
-    let badge = zrowui_ui.styled_badge<Msg>(th, if ok { "installed" } else { "missing" }, if ok { th.success } else { th.warning })
-    let name = zrowui_ui.text<Msg>(label, zrowui_ui.Style.new().font_size(12.5f32).color(th.text_primary).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis())
-    let det = zrowui_ui.text<Msg>(detail, zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted).flex_shrink(0.0f32))
+    let badge = pixel_badge(th, if ok { "INSTALLED" } else { "MISSING" }, if ok { 1u8 } else { 2u8 })
+    let name = zrowui_ui.text<Msg>(label, zrowui_ui.Style.new().font_size(11.5f32).mono().color(th.text_primary).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis())
+    let det = zrowui_ui.text<Msg>(detail, zrowui_ui.Style.new().font_size(10.5f32).mono().color(th.text_muted).flex_shrink(0.0f32))
     zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), [name, det, badge])
 }
 
@@ -1242,65 +1464,70 @@ fn settings_modal(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
     }
     let content: Vec<zrowui_ui.View<Msg>> = []
     // Search folders.
-    content.push(section_label(th, "Search folders"))
+    content.push(section_label(th, "SEARCH FOLDERS"))
     if s.roots.len() == 0u64 {
-        content.push(zrowui_ui.muted_text<Msg>(th, "No folders yet. Add the folders DigUp should index and search."))
+        content.push(zrowui_ui.text<Msg>("No folders yet. Add the folders DigUp should index and search.", zrowui_ui.Style.new().font_size(11.0f32).mono().color(th.text_muted)))
     } else {
         let root_rows: Vec<zrowui_ui.View<Msg>> = []
         let i: u64 = 0u64
         while i < s.roots.len() {
-            let pth = zrowui_ui.text<Msg>(s.roots[i].clone(), zrowui_ui.Style.new().font_size(12.5f32).color(th.text_primary).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis())
-            let rm = zrowui_ui.ghost_button<Msg>(th, "Remove", .RemoveRoot(i)).with_test_id("remove-root-${i}")
-            root_rows.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32).padding_xy(8.0f32, 4.0f32).background_color(th.bg_input).border_radius(8.0f32), [pth, rm]))
+            let pth = zrowui_ui.text<Msg>(s.roots[i].clone(), zrowui_ui.Style.new().font_size(11.5f32).mono().color(th.text_primary).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis())
+            let rm = pixel_button(th, "REMOVE", 2u8, .RemoveRoot(i)).with_test_id("remove-root-${i}")
+            root_rows.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32).padding_xy(8.0f32, 4.0f32).background_color(th.bg_input).border(1.0f32, th.border), [pth, rm]))
             i += 1u64
         }
-        let list_h = if s.roots.len() > 3u64 { 134.0f32 } else { s.roots.len().to_f32() * 46.0f32 }
+        let list_h = if s.roots.len() > 3u64 { 134.0f32 } else { s.roots.len().to_f32() * 44.0f32 }
         let area = zrowui_ui.Style.new().height(list_h).flex_shrink(0.0f32).clip(true)
         content.push(zrowui_ui.scroll_area<Msg>(area, move root_rows).with_id("roots-scroll"))
     }
     let folder_btns: Vec<zrowui_ui.View<Msg>> = [
-        zrowui_ui.secondary_button<Msg>(th, "Add folder…", .OpenPicker).with_test_id("add-folder"),
-        zrowui_ui.primary_button<Msg>(th, if s.indexing { "Indexing…" } else { "Index now" }, .StartIndex).with_test_id("index-now").with_disabled(s.indexing),
-        zrowui_ui.secondary_button<Msg>(th, if s.code_index { "Code index: on" } else { "Code index: off" }, .ToggleCodeIndex).with_test_id("toggle-code"),
+        pixel_button(th, "ADD FOLDER…", 1u8, .OpenPicker).with_test_id("add-folder"),
+        pixel_button(th, if s.indexing { "INDEXING…" } else { "INDEX NOW" }, 0u8, .StartIndex).with_test_id("index-now").with_disabled(s.indexing),
+        pixel_button(th, if s.code_index { "CODE INDEX: ON" } else { "CODE INDEX: OFF" }, 1u8, .ToggleCodeIndex).with_test_id("toggle-code"),
     ]
     content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), move folder_btns))
     let inote = if s.indexing { "Indexing… ${s.index_note}" } else if s.index_note.len > 0u64 { s.index_note.clone() } else { "Folders are indexed into ${s.db_path}" }
-    content.push(zrowui_ui.text<Msg>(inote, zrowui_ui.Style.new().font_size(11.5f32).color(if s.indexing { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(2u32)))
-    content.push(zrowui_ui.styled_divider<Msg>(th))
+    content.push(zrowui_ui.text<Msg>(inote, zrowui_ui.Style.new().font_size(10.5f32).mono().color(if s.indexing { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(2u32)))
+    content.push(dither_line(th))
     // Model files and download.
-    content.push(section_label(th, "Model"))
-    content.push(info_line(th, "Model folder", s.model_dir.clone()))
-    content.push(model_file_row(th, "Text model · embeddinggemma-2-Q8_0.gguf", "310 MB", s.text_ok))
-    content.push(model_file_row(th, "Vision + audio · mmproj-embeddinggemma-2-Q8_0.gguf", "555 MB", s.mmproj_ok))
+    content.push(section_label(th, "MODEL"))
+    content.push(info_line(th, "MODEL FOLDER", s.model_dir.clone()))
+    content.push(model_file_row(th, "embeddinggemma-2-Q8_0.gguf", "310 MB", s.text_ok))
+    content.push(model_file_row(th, "mmproj-embeddinggemma-2-Q8_0.gguf", "555 MB", s.mmproj_ok))
     let model_btns: Vec<zrowui_ui.View<Msg>> = []
     if !s.text_ok || !s.mmproj_ok {
-        model_btns.push(zrowui_ui.primary_button<Msg>(th, if s.downloading { "Downloading…" } else { "Download models" }, .DownloadModels).with_test_id("download-models").with_disabled(s.downloading))
+        model_btns.push(pixel_button(th, if s.downloading { "DOWNLOADING…" } else { "DOWNLOAD MODELS" }, 0u8, .DownloadModels).with_test_id("download-models").with_disabled(s.downloading))
     }
-    model_btns.push(zrowui_ui.secondary_button<Msg>(th, "Reload model", .ReloadModel).with_test_id("reload-model"))
-    model_btns.push(zrowui_ui.secondary_button<Msg>(th, "Reveal models", .RevealModels).with_test_id("reveal-models"))
+    model_btns.push(pixel_button(th, "RELOAD MODEL", 1u8, .ReloadModel).with_test_id("reload-model"))
+    model_btns.push(pixel_button(th, "REVEAL MODELS", 1u8, .RevealModels).with_test_id("reveal-models"))
     content.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), move model_btns))
+    if s.downloading {
+        let pct = if s.download_total > 0u64 { (s.download_got.to_f64() * 100.0f64 / s.download_total.to_f64()).to_u64() } else { 0u64 }
+        content.push(pixel_progress(th, pct))
+    }
     let dnote = if s.downloading {
         let pct = if s.download_total > 0u64 { (s.download_got.to_f64() * 100.0f64 / s.download_total.to_f64()).to_u64() } else { 0u64 }
         let fname = if s.download_file.len > 0u64 { s.download_file.clone() } else { "model".clone() }
         "Downloading ${fname} · ${pct}% (${s.download_got / 1048576u64} / ${s.download_total / 1048576u64} MB)"
     } else if s.download_note.len > 0u64 { s.download_note.clone() } else { s.model_note.clone() }
-    content.push(zrowui_ui.text<Msg>(dnote, zrowui_ui.Style.new().font_size(11.5f32).color(if s.downloading { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(2u32)))
-    content.push(zrowui_ui.styled_divider<Msg>(th))
+    content.push(zrowui_ui.text<Msg>(dnote, zrowui_ui.Style.new().font_size(10.5f32).mono().color(if s.downloading { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(2u32)))
+    content.push(dither_line(th))
     // Index paths.
-    content.push(section_label(th, "Index paths"))
-    content.push(info_line(th, "Main index", s.db_path.clone()))
-    content.push(info_line(th, "Code index", s.code_path.clone()))
-    content.push(zrowui_ui.muted_text<Msg>(th, "Set DIGUP_DB / DIGUP_MODELS to override. The text model stays loaded in the background worker for the life of the window."))
+    content.push(section_label(th, "INDEX PATHS"))
+    content.push(info_line(th, "MAIN INDEX", s.db_path.clone()))
+    content.push(info_line(th, "CODE INDEX", s.code_path.clone()))
+    content.push(zrowui_ui.text<Msg>("Set DIGUP_DB / DIGUP_MODELS to override. The text model stays loaded in the background worker for the life of the window.", zrowui_ui.Style.new().font_size(10.5f32).mono().color(th.text_muted).max_lines(3u32)))
     let header_kids: Vec<zrowui_ui.View<Msg>> = [
-        zrowui_ui.card_title<Msg>(th, "Settings"),
+        pixel_drop(th, 3.0f32, true),
+        zrowui_ui.text<Msg>("SETTINGS", zrowui_ui.Style.new().font_size(15.0f32).mono().bold().color(th.text_primary).letter_spacing(1.6f32)),
         zrowui_ui.spacer<Msg>(1.0f32),
-        zrowui_ui.secondary_button<Msg>(th, "Done", .CloseSettings).with_test_id("settings-close"),
+        pixel_button(th, "DONE", 1u8, .CloseSettings).with_test_id("settings-close"),
     ]
     let header = zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), move header_kids)
     let area_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32).gap(8.0f32)
     let scroll = zrowui_ui.scroll_area<Msg>(area_style, move content).with_id("settings-scroll")
-    let kids: Vec<zrowui_ui.View<Msg>> = [header, zrowui_ui.styled_divider<Msg>(th), scroll]
-    let dialog = zrowui_ui.Style.new().flex_col().width(680.0f32).height(520.0f32).padding(20.0f32).gap(10.0f32).background_color(th.bg_elevated).border(1.0f32, th.border_focus).border_radius(th.radius_lg).shadow(0.0f32, 16.0f32, 40.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 170u8))
+    let kids: Vec<zrowui_ui.View<Msg>> = [header, dither_line(th), scroll]
+    let dialog = zrowui_ui.Style.new().flex_col().width(680.0f32).height(520.0f32).padding(20.0f32).gap(10.0f32).background_color(th.bg_elevated).border(1.0f32, th.primary_hover).border_radius(0.0f32).shadow(0.0f32, 16.0f32, 40.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 170u8))
     let backdrop = zrowui_ui.Style.new().background_color(th.modal_backdrop)
     zrowui_ui.modal<Msg>(true, backdrop, dialog, move kids).with_test_id("settings-modal").on_dismiss(.CloseSettings)
 }
@@ -1309,90 +1536,90 @@ fn picker_modal(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
     if !s.show_picker {
         return zrowui_ui.modal<Msg>(false, zrowui_ui.Style.new(), zrowui_ui.Style.new(), [])
     }
-    let path_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).height(36.0f32).padding_xy(10.0f32, 7.0f32).background_color(th.bg_input).border(1.0f32, th.border).border_radius(8.0f32).color(th.text_primary).font_size(13.0f32).focus_border(th.border_focus)
+    let path_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).height(36.0f32).padding_xy(10.0f32, 7.0f32).background_color(th.bg_input).border(1.0f32, th.border).border_radius(0.0f32).color(th.text_primary).font_size(12.5f32).mono().focus_border(th.primary_hover)
     let path_field = zrowui_ui.text_field<Msg>("picker_path", s.picker_path.clone(), "/path/to/folder", path_style).on_change(.PickerPath).on_submit(.PickerGo).autofocus()
-    let go = zrowui_ui.secondary_button<Msg>(th, "Go", .PickerGo).with_test_id("picker-go")
-    let up = zrowui_ui.secondary_button<Msg>(th, "Up", .PickerUp).with_test_id("picker-up")
+    let go = pixel_button(th, "GO", 1u8, .PickerGo).with_test_id("picker-go")
+    let up = pixel_button(th, "UP", 1u8, .PickerUp).with_test_id("picker-up")
     let path_row = zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), [path_field, go, up])
     let note = if s.picker_loading { "Reading folder…".clone() } else if s.picker_error.len > 0u64 { s.picker_error.clone() } else { "Pick a subfolder, or add the current folder.".clone() }
     let dir_rows: Vec<zrowui_ui.View<Msg>> = []
     let i: u64 = 0u64
     while i < s.picker_dirs.len() {
         let nm = digup.base_name(s.picker_dirs[i].clone())
-        let label = zrowui_ui.text<Msg>("▸  ${nm}", zrowui_ui.Style.new().font_size(13.0f32).color(th.text_primary).flex_grow(1.0f32).max_lines(1u32).ellipsis())
-        let row_st = zrowui_ui.Style.new().flex_row().align_items(.Center).gap(8.0f32).padding_xy(10.0f32, 7.0f32).border_radius(8.0f32).background_color(th.bg_surface).hover_bg(th.bg_elevated).cursor(.Pointer).flex_shrink(0.0f32)
+        let label = zrowui_ui.text<Msg>("> ${nm}", zrowui_ui.Style.new().font_size(12.0f32).mono().color(th.text_primary).flex_grow(1.0f32).max_lines(1u32).ellipsis())
+        let row_st = zrowui_ui.Style.new().flex_row().align_items(.Center).gap(8.0f32).padding_xy(10.0f32, 7.0f32).border_radius(0.0f32).background_color(th.bg_surface).border(1.0f32, th.border).hover_bg(th.secondary_hover).cursor(.Pointer).flex_shrink(0.0f32)
         dir_rows.push(zrowui_ui.row<Msg>(row_st, [label]).with_id("dir-${i}").on_click(.PickerEnter(i)))
         i += 1u64
     }
     if s.picker_dirs.len() == 0u64 && !s.picker_loading && s.picker_error.len == 0u64 {
-        dir_rows.push(zrowui_ui.muted_text<Msg>(th, "No subfolders here."))
+        dir_rows.push(zrowui_ui.text<Msg>("No subfolders here.", zrowui_ui.Style.new().font_size(11.0f32).mono().color(th.text_muted)))
     }
     let area = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32)
     let list = zrowui_ui.scroll_area<Msg>(area, move dir_rows).with_id("picker-scroll")
     let footer_kids: Vec<zrowui_ui.View<Msg>> = [
-        zrowui_ui.primary_button<Msg>(th, "Add this folder", .PickerChoose).with_test_id("picker-choose"),
-        zrowui_ui.secondary_button<Msg>(th, "Cancel", .ClosePicker).with_test_id("picker-cancel"),
+        pixel_button(th, "ADD THIS FOLDER", 0u8, .PickerChoose).with_test_id("picker-choose"),
+        pixel_button(th, "CANCEL", 1u8, .ClosePicker).with_test_id("picker-cancel"),
     ]
     let footer = zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(8.0f32), move footer_kids)
     let header_kids: Vec<zrowui_ui.View<Msg>> = [
-        zrowui_ui.card_title<Msg>(th, "Add a folder"),
+        pixel_drop(th, 3.0f32, true),
+        zrowui_ui.text<Msg>("ADD A FOLDER", zrowui_ui.Style.new().font_size(15.0f32).mono().bold().color(th.text_primary).letter_spacing(1.6f32)),
         zrowui_ui.spacer<Msg>(1.0f32),
-        zrowui_ui.secondary_button<Msg>(th, "Cancel", .ClosePicker).with_test_id("picker-cancel-top"),
+        pixel_button(th, "CANCEL", 1u8, .ClosePicker).with_test_id("picker-cancel-top"),
     ]
     let header = zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), move header_kids)
-    let kids: Vec<zrowui_ui.View<Msg>> = [header, path_row, zrowui_ui.text<Msg>(note, zrowui_ui.Style.new().font_size(11.5f32).color(if s.picker_error.len > 0u64 { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(1u32).ellipsis()), list, footer]
-    let dialog = zrowui_ui.Style.new().flex_col().width(620.0f32).height(430.0f32).padding(20.0f32).gap(10.0f32).background_color(th.bg_elevated).border(1.0f32, th.border_focus).border_radius(th.radius_lg).shadow(0.0f32, 16.0f32, 40.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 170u8))
+    let kids: Vec<zrowui_ui.View<Msg>> = [header, path_row, zrowui_ui.text<Msg>(note, zrowui_ui.Style.new().font_size(10.5f32).mono().color(if s.picker_error.len > 0u64 { th.warning } else { th.text_muted }).flex_shrink(0.0f32).max_lines(1u32).ellipsis()), list, dither_line(th), footer]
+    let dialog = zrowui_ui.Style.new().flex_col().width(620.0f32).height(430.0f32).padding(20.0f32).gap(10.0f32).background_color(th.bg_elevated).border(1.0f32, th.primary_hover).border_radius(0.0f32).shadow(0.0f32, 16.0f32, 40.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 170u8))
     let backdrop = zrowui_ui.Style.new().background_color(th.modal_backdrop)
     zrowui_ui.modal<Msg>(true, backdrop, dialog, move kids).with_test_id("picker-modal").on_dismiss(.ClosePicker)
 }
 
 fn main_view(s: State) -> zrowui_ui.View<Msg> {
-    let th = zrowui_ui.Theme.dark()
+    let th = blood_theme()
     let page: Vec<zrowui_ui.View<Msg>> = []
-    // Command bar: brand mark + wordmark + search field + model status + Settings.
-    let brand_mark = zrowui_ui.col<Msg>(zrowui_ui.Style.new().size(28.0f32, 28.0f32).flex_shrink(0.0f32).align_items(.Center).justify_content(.Center).background_color(th.primary).border_radius(8.0f32), [
-        zrowui_ui.text<Msg>("D", zrowui_ui.Style.new().font_size(15.0f32).bold().color(zrowui_ui.rgb(255u8, 255u8, 255u8))),
-    ])
-    let brand_name = zrowui_ui.text<Msg>("DigUp", zrowui_ui.Style.new().font_size(15.0f32).bold().color(th.text_primary))
-    let bar_sep = zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().width(1.0f32).height(22.0f32).flex_shrink(0.0f32).background_color(th.border), [])
+    // Command bar: pixel drop mark + wordmark + search field + model status + Settings.
+    let brand_mark = pixel_drop(th, 3.0f32, true)
+    let brand_name = zrowui_ui.text<Msg>("DIGUP", zrowui_ui.Style.new().font_size(15.0f32).mono().bold().color(th.text_primary).letter_spacing(2.2f32))
+    let brand_tag = zrowui_ui.text<Msg>("//", zrowui_ui.Style.new().font_size(13.0f32).mono().bold().color(th.primary_hover))
+    let bar_sep = zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().width(1.0f32).height(24.0f32).flex_shrink(0.0f32).background_color(th.border), [])
     let input_style = zrowui_ui.Style.new()
         .flex_grow(1.0f32)
         .flex_basis(0.0f32)
         .height(38.0f32)
-        .padding_xy(2.0f32, 8.0f32)
+        .padding_xy(10.0f32, 8.0f32)
         .background_color(th.bg_input)
-        .border(1.0f32, zrowui_ui.with_alpha(th.border_focus, 0u8))
-        .border_radius(th.radius_sm)
+        .border(1.0f32, th.border)
+        .border_radius(0.0f32)
         .color(th.text_primary)
-        .font_size(16.0f32)
-        .focus_border(zrowui_ui.with_alpha(th.border_focus, 0u8))
-    let input = zrowui_ui.text_field<Msg>("query", s.query.clone(), "Search files, screenshots, sounds or code: retry with backoff", input_style).on_change(.Query).autofocus()
-    let model_label = if s.model_ready { "model ready" } else if s.model_exists { "model loading" } else { "words only" }
+        .font_size(14.0f32)
+        .mono()
+        .focus_border(th.primary_hover)
+    let input = zrowui_ui.text_field<Msg>("query", s.query.clone(), "search files, screenshots, sound or code…", input_style).on_change(.Query).autofocus()
+    let model_label = if s.model_ready { "MODEL READY" } else if s.model_exists { "LOADING" } else { "WORDS ONLY" }
     let model_accent = if s.model_ready { th.success } else if s.model_exists { th.warning } else { th.text_muted }
-    let model_dot = zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().size(8.0f32, 8.0f32).flex_shrink(0.0f32).border_radius(4.0f32).background_color(model_accent), [])
-    let model_text = zrowui_ui.text<Msg>(model_label, zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted))
+    let model_dot = zrowui_ui.box_view<Msg>(zrowui_ui.Style.new().size(8.0f32, 8.0f32).flex_shrink(0.0f32).background_color(model_accent), [])
+    let model_text = zrowui_ui.text<Msg>(model_label, zrowui_ui.Style.new().font_size(10.0f32).mono().bold().color(th.text_muted).letter_spacing(0.8f32))
     let model_row = zrowui_ui.row<Msg>(zrowui_ui.Style.new().align_items(.Center).gap(6.0f32).flex_shrink(0.0f32), [model_dot, model_text])
-    let settings_btn = zrowui_ui.secondary_button<Msg>(th, "Settings", .ToggleSettings).with_test_id("settings")
+    let settings_btn = pixel_button(th, "SETTINGS", 1u8, .ToggleSettings).with_test_id("settings")
     let bar_style = zrowui_ui.Style.new()
         .flex_row()
         .align_items(.Center)
-        .gap(10.0f32)
-        .height(54.0f32)
+        .gap(11.0f32)
+        .height(58.0f32)
         .flex_shrink(0.0f32)
-        .padding_xy(12.0f32, 8.0f32)
-        .background_color(th.bg_input)
-        .border(1.0f32, th.border_focus)
-        .border_radius(14.0f32)
-        .shadow(0.0f32, 8.0f32, 22.0f32, 0.0f32, zrowui_ui.rgba(0u8, 0u8, 0u8, 90u8))
-    page.push(zrowui_ui.row<Msg>(bar_style, [brand_mark, brand_name, bar_sep, input, model_row, settings_btn]))
+        .padding_xy(14.0f32, 9.0f32)
+        .background_color(th.bg_surface)
+        .border(1.0f32, th.border)
+        .border_radius(0.0f32)
+    page.push(zrowui_ui.row<Msg>(bar_style, [brand_mark, brand_name, brand_tag, bar_sep, input, model_row, settings_btn]))
     // Scope chips.
     let chips: Vec<zrowui_ui.View<Msg>> = [
-        filter_chip(th, "All", "", s.kind_filter.clone()),
-        filter_chip(th, "Doc", "doc", s.kind_filter.clone()),
-        filter_chip(th, "Image", "image", s.kind_filter.clone()),
-        filter_chip(th, "Audio", "audio", s.kind_filter.clone()),
-        filter_chip(th, "Video", "video", s.kind_filter.clone()),
-        filter_chip(th, "Code", "code", s.kind_filter.clone()),
+        filter_chip(th, "ALL", "", s.kind_filter.clone()),
+        filter_chip(th, "DOC", "doc", s.kind_filter.clone()),
+        filter_chip(th, "IMAGE", "image", s.kind_filter.clone()),
+        filter_chip(th, "AUDIO", "audio", s.kind_filter.clone()),
+        filter_chip(th, "VIDEO", "video", s.kind_filter.clone()),
+        filter_chip(th, "CODE", "code", s.kind_filter.clone()),
     ]
     page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(6.0f32), move chips))
     // Body: results list + preview.
@@ -1400,12 +1627,12 @@ fn main_view(s: State) -> zrowui_ui.View<Msg> {
     let detail = detail_view(th, s)
     page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32).gap(10.0f32), [results, detail]))
     // Footer: status, count, shortcut hints.
-    let status_style = zrowui_ui.Style.new().font_size(11.5f32).color(th.text_muted).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis()
+    let status_style = zrowui_ui.Style.new().font_size(10.5f32).mono().color(th.text_muted).flex_grow(1.0f32).flex_basis(0.0f32).min_width(0.0f32).max_lines(1u32).ellipsis()
     let foot: Vec<zrowui_ui.View<Msg>> = [zrowui_ui.text<Msg>(s.status.clone(), status_style)]
     if s.results.len() > 0u64 {
-        foot.push(zrowui_ui.text<Msg>("${visible_count(s)} / ${s.results.len()}", zrowui_ui.Style.new().font_size(11.5f32).color(th.text_muted)))
+        foot.push(zrowui_ui.text<Msg>("${visible_count(s)} / ${s.results.len()}", zrowui_ui.Style.new().font_size(10.5f32).mono().color(th.text_primary)))
     }
-    foot.push(zrowui_ui.text<Msg>("↑↓ navigate   ↵ open   ⌘↩ reveal   ⌘, settings", zrowui_ui.Style.new().font_size(11.0f32).color(th.text_muted).flex_shrink(0.0f32)))
+    foot.push(zrowui_ui.text<Msg>("↑↓ navigate   ↵ open   ⌘↩ reveal   ⌘, settings", zrowui_ui.Style.new().font_size(10.0f32).mono().color(th.text_muted).flex_shrink(0.0f32)))
     page.push(zrowui_ui.row<Msg>(zrowui_ui.Style.new().flex_shrink(0.0f32).align_items(.Center).gap(10.0f32), move foot))
     let page_view = zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).gap(10.0f32).padding(14.0f32), move page)
     if !s.show_settings && !s.show_picker {
@@ -1418,7 +1645,10 @@ fn main_view(s: State) -> zrowui_ui.View<Msg> {
             .on_key("Meta+,", .ToggleSettings)
     }
     let overlay = if s.show_picker { picker_modal(th, s) } else if s.show_settings { settings_modal(th, s) } else { zrowui_ui.modal<Msg>(false, zrowui_ui.Style.new(), zrowui_ui.Style.new(), []) }
-    let root: Vec<zrowui_ui.View<Msg>> = [page_view, overlay]
+    // Flowing pixel "vein" strips frame the window top and bottom.
+    let top_vein = blood_flow_strip(th, 96u64, false, 1400u32, 3.0f32)
+    let bottom_vein = blood_flow_strip(th, 96u64, true, 2000u32, 2.0f32)
+    let root: Vec<zrowui_ui.View<Msg>> = [top_vein, page_view, bottom_vein, overlay]
     zrowui_ui.col<Msg>(zrowui_ui.Style.new().flex_col().flex_grow(1.0f32).background_color(th.bg_canvas), move root)
 }
 

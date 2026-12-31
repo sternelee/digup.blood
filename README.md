@@ -56,7 +56,11 @@ Core engine CLI with text embeddings and hybrid search:
   920x580 window — one command bar (brand mark + search field + model-status dot + Settings),
   debounced live search as you type (140 ms), kind scope chips, a keyboard-driven result list
   with thumbnails and kind badges, a preview/detail pane with Open / Reveal in Finder, and a
-  footer with status, count and shortcut hints. A Settings page manages the folders DigUp
+  footer with status, count and shortcut hints. Styled after the Blood language site — warm
+  near-black ground, bone ink, crimson accents, square corners and monospace type — with
+  pixel-art touches (a 7x7 pixel blood-drop logo with a heartbeat pulse, pixel kind badges,
+  dither rules, a pixel download progress bar) and animated pixel "blood flow" veins along
+  the top and bottom edges plus a pulsing accent on the selected row. A Settings page manages the folders DigUp
   indexes (in-app folder browser, remove, Index now, optional code index) and the models
   (installed/missing status, one-click download of the two pinned Hugging Face Q8_0 files with
   progress, reload, reveal). Slow work runs beside the interface on a `zrowui_lane` worker:
