@@ -1,0 +1,300 @@
+/// macOS platform bridge over native/macos_media.m: Vision OCR, ImageIO decode and
+/// AudioToolbox audio decode. The C side writes into caller buffers (two-call probe pattern:
+/// an empty output returns the required byte count).
+namespace digup
+
+pub shareable extern service MacMedia {
+    @target(os: "macos")
+    fn ocr(bytes: [u8], mut out: [u8]) -> i64 = "blood_digup_ocr"
+
+    @target(os: "macos")
+    fn imageio_decode(bytes: [u8], max_pixel: u32, mut rgb: [u8], mut out_w: u32, mut out_h: u32) -> i64 = "blood_digup_imageio_decode"
+
+    @target(os: "macos")
+    fn audio_wav(path: [u8], mut out: [u8]) -> i64 = "blood_digup_audio_wav"
+
+    @target(os: "macos")
+    fn ocr_rgb(bytes: [u8], width: u32, height: u32, mut out: [u8]) -> i64 = "blood_digup_ocr_rgb"
+
+    @target(os: "macos")
+    fn pdf_pages(bytes: [u8]) -> i64 = "blood_digup_pdf_page_count"
+
+    @target(os: "macos")
+    fn pdf_render(bytes: [u8], page_index: u32, max_pixel: u32, mut rgb: [u8], mut out_w: u32, mut out_h: u32) -> i64 = "blood_digup_pdf_render_page"
+}
+
+/// Number of pages in a PDF, or 0 when the document cannot be opened.
+pub fn pdf_page_count(bytes: [u8]) -> u64 needs { MacMedia } {
+    let n = MacMedia.pdf_pages(bytes)
+    if n <= 0i64 { 0u64 } else { n.to_u64() }
+}
+
+/// Renders one PDF page (0-based) to packed RGB8 on white, long side capped at max_pixel.
+pub fn pdf_render_page(bytes: [u8], page_index: u64, max_pixel: u64) -> Result<ImageRgb, str> needs { MacMedia } {
+    let d0: Vec<u8> = Vec.filled(1u64, 0u8)
+    let w0: u32 = 0u32
+    let h0: u32 = 0u32
+    let need = MacMedia.pdf_render(bytes, page_index.to_u32(), max_pixel.to_u32(), mut d0.slice_mut(0, 1u64), mut w0, mut h0)
+    if need <= 0i64 { return .Err("pdf page render failed") }
+    let n = need.to_u64()
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let got = MacMedia.pdf_render(bytes, page_index.to_u32(), max_pixel.to_u32(), mut buf.slice_mut(0, n), mut w, mut h)
+    if got <= 0i64 || got.to_u64() < n { return .Err("pdf page render failed") }
+    .Ok(ImageRgb { w: w.to_u64(), h: h.to_u64(), rgb: buf })
+}
+
+/// Recognizes text in image bytes (PNG/JPEG/HEIC/etc.) with Vision; "" when no text or failure.
+pub fn ocr_text(bytes: [u8]) -> str needs { MacMedia } {
+    let d0: Vec<u8> = Vec.filled(1u64, 0u8)
+    let need0 = MacMedia.ocr(bytes, mut d0.slice_mut(0, 1u64))
+    if need0 <= 0i64 { return "" }
+    let n = need0.to_u64()
+    let buf: Vec<u8> = Vec.filled(n + 1u64, 0u8)
+    let got = MacMedia.ocr(bytes, mut buf.slice_mut(0, n + 1u64))
+    if got <= 0i64 { return "" }
+    let m = if got.to_u64() > n { n } else { got.to_u64() }
+    let all: [u8] = buf.view_of()
+    std.text.from_utf8_lossy(all[0u64..m])
+}
+
+/// Recognizes text in packed RGB8 pixels (e.g. a rendered PDF page) with Vision; "" on failure.
+pub fn ocr_rgb_bytes(rgb: [u8], width: u64, height: u64) -> str needs { MacMedia } {
+    let d0: Vec<u8> = Vec.filled(1u64, 0u8)
+    let need0 = MacMedia.ocr_rgb(rgb, width.to_u32(), height.to_u32(), mut d0.slice_mut(0, 1u64))
+    if need0 <= 0i64 { return "" }
+    let n = need0.to_u64()
+    let buf: Vec<u8> = Vec.filled(n + 1u64, 0u8)
+    let got = MacMedia.ocr_rgb(rgb, width.to_u32(), height.to_u32(), mut buf.slice_mut(0, n + 1u64))
+    if got <= 0i64 { return "" }
+    let m = if got.to_u64() > n { n } else { got.to_u64() }
+    let all: [u8] = buf.view_of()
+    std.text.from_utf8_lossy(all[0u64..m])
+}
+
+/// Decodes image bytes with ImageIO (HEIC/AVIF/RAW, EXIF orientation, etc.), long side capped at
+/// max_pixel when > 0, into packed RGB8.
+pub fn imageio_rgb(bytes: [u8], max_pixel: u64) -> Result<ImageRgb, str> needs { MacMedia } {
+    let w0: u32 = 0u32
+    let h0: u32 = 0u32
+    let d0: Vec<u8> = Vec.filled(1u64, 0u8)
+    let need = MacMedia.imageio_decode(bytes, max_pixel.to_u32(), mut d0.slice_mut(0, 1u64), mut w0, mut h0)
+    if need <= 0i64 { return .Err("image decode failed") }
+    let n = need.to_u64()
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let got = MacMedia.imageio_decode(bytes, max_pixel.to_u32(), mut buf.slice_mut(0, n), mut w, mut h)
+    if got <= 0i64 || got.to_u64() < n { return .Err("image decode failed") }
+    .Ok(ImageRgb { w: w.to_u64(), h: h.to_u64(), rgb: buf })
+}
+
+/// Decodes audio bytes at path: WAV/FLAC use the built-in decoders, everything else goes
+/// through AudioToolbox (MP3/M4A/AAC/AIFF/CAF) to 16 kHz mono WAV and back to f32.
+pub fn decode_audio_mac(path: str, bytes: [u8]) -> Result<Vec<f32>, str> needs { MacMedia, std.sys.Process } {
+    if bytes.len >= 4u64 && bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8 {
+        return decode_wav(bytes)
+    }
+    if bytes.len >= 4u64 && bytes[0] == 102u8 && bytes[1] == 76u8 && bytes[2] == 97u8 && bytes[3] == 67u8 {
+        return decode_flac(bytes)
+    }
+    let pbytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < path.len {
+        pbytes.push(path.byte(i))
+        i += 1u64
+    }
+    let d0: Vec<u8> = Vec.filled(1u64, 0u8)
+    let need0 = MacMedia.audio_wav(pbytes.view_of(), mut d0.slice_mut(0, 1u64))
+    if need0 > 0i64 {
+        let n = need0.to_u64()
+        let buf: Vec<u8> = Vec.filled(n, 0u8)
+        let got = MacMedia.audio_wav(pbytes.view_of(), mut buf.slice_mut(0, n))
+        if got > 0i64 && got.to_u64() >= n {
+            match decode_wav(buf.view_of()) {
+                .Ok(v) => return .Ok(v),
+                .Err(_) => {},
+            }
+        }
+    }
+    ffmpeg_audio(path)
+}
+
+/// Decodes ImageIO-only formats (HEIC/AVIF/RAW/etc.) with the long side capped at max_pixel (EXIF
+/// orientation applied) and rejects pictures under min_side.
+pub fn prepare_image_io(bytes: [u8], max_pixel: u64, min_side: u64) -> Result<ImageRgb, str> needs { MacMedia } {
+    let img = match imageio_rgb(bytes, max_pixel) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let longest = if img.w > img.h { img.w } else { img.h }
+    if longest < min_side { return .Err("image too small") }
+    .Ok(img)
+}
+
+/// Decodes compressed audio or a video's soundtrack with ffmpeg to 16 kHz mono f32 samples.
+pub fn ffmpeg_audio(path: str) -> Result<Vec<f32>, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-v", "error", "-nostdin", "-i", path.clone(), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-acodec", "pcm_f32le", "-"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.run_bytes(cmd, 268435456u64)? } catch { _ => return .Err("ffmpeg unavailable") }
+    let ok = out.status is std.sys.Exit.Code { code: 0 }
+    if !ok { return .Err("audio decode failed") }
+    let raw = out.stdout
+    let p: [u8] = raw.view_of()
+    let n = raw.len() / 4u64
+    let samples: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let at = i * 4u64
+        let bits = p[at].to_u32() | (p[at + 1u64].to_u32() << 8) | (p[at + 2u64].to_u32() << 16) | (p[at + 3u64].to_u32() << 24)
+        samples.push(std.f32.from_bits(bits))
+        i += 1u64
+    }
+    if samples.len() == 0u64 { return .Err("audio decode failed") }
+    .Ok(samples)
+}
+
+pub struct VideoFrame { pub start: f64, pub end: f64, pub img: ImageRgb }
+
+fn find_png_start(data: [u8], from: u64) -> i64 {
+    let i = from
+    while i + 8u64 <= data.len {
+        if data[i] == 137u8 && data[i + 1u64] == 80u8 && data[i + 2u64] == 78u8 && data[i + 3u64] == 71u8
+            && data[i + 4u64] == 13u8 && data[i + 5u64] == 10u8 && data[i + 6u64] == 26u8 && data[i + 7u64] == 10u8 {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn average_hash(img: ImageRgb) -> u64 {
+    let cells: buf<u64> = std.buf.filled(64u64, 0u64)
+    let cy: u64 = 0
+    while cy < 8u64 {
+        let y0 = cy * img.h / 8u64
+        let mut_y1 = (cy + 1u64) * img.h / 8u64
+        if mut_y1 <= y0 { mut_y1 = y0 + 1u64 }
+        if mut_y1 > img.h { mut_y1 = img.h }
+        let cx: u64 = 0
+        while cx < 8u64 {
+            let x0 = cx * img.w / 8u64
+            let mut_x1 = (cx + 1u64) * img.w / 8u64
+            if mut_x1 <= x0 { mut_x1 = x0 + 1u64 }
+            if mut_x1 > img.w { mut_x1 = img.w }
+            let sum: u64 = 0u64
+            let cnt: u64 = 0u64
+            let y = y0
+            while y < mut_y1 {
+                let x = x0
+                while x < mut_x1 {
+                    let p = (y * img.w + x) * 3u64
+                    let r = img.rgb[p].to_u64()
+                    let g = img.rgb[p + 1u64].to_u64()
+                    let b = img.rgb[p + 2u64].to_u64()
+                    sum += (r * 299u64 + g * 587u64 + b * 114u64) / 1000u64
+                    cnt += 1u64
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            if cnt > 0u64 { cells.set(cy * 8u64 + cx, sum / cnt) }
+            cx += 1u64
+        }
+        cy += 1u64
+    }
+    let total: u64 = 0u64
+    let i: u64 = 0
+    while i < 64u64 { total += cells.get(i); i += 1u64 }
+    let mean = total / 64u64
+    let h: u64 = 0u64
+    let j: u64 = 0
+    while j < 64u64 {
+        if cells.get(j) > mean { h |= (1u64 << j) }
+        j += 1u64
+    }
+    h
+}
+
+fn hamming64(a: u64, b: u64) -> u32 {
+    let x = a ^ b
+    let c: u32 = 0u32
+    let i: u64 = 0
+    while i < 64u64 {
+        if ((x >> i) & 1u64) != 0u64 { c += 1u32 }
+        i += 1u64
+    }
+    c
+}
+
+/// Samples video frames with ffmpeg (one every interval seconds, PNG frames from stdout),
+/// dropping near-duplicates (8x8 average hash within 4 bits) and stretching each kept frame's
+/// span to the next kept frame.
+pub fn ffmpeg_video_frames(path: str, interval: f64, max_frames: u64) -> Result<Vec<VideoFrame>, str> needs { std.sys.Process, MacMedia } {
+    let cmd = std.sys.command("ffmpeg")
+    let fps_arg = "fps=1/${interval}"
+    let max_arg = "${max_frames}"
+    for a in ["-v", "error", "-nostdin", "-i", path.clone(), "-an", "-vf", fps_arg, "-frames:v", max_arg, "-f", "image2pipe", "-c:v", "png", "-"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.run_bytes(cmd, 536870912u64)? } catch { _ => return .Err("ffmpeg unavailable") }
+    let ok = out.status is std.sys.Exit.Code { code: 0 }
+    if !ok { return .Err("video decode failed") }
+    let raw = out.stdout
+    let data: [u8] = raw.view_of()
+    let n = data.len
+    let frames: Vec<VideoFrame> = []
+    let hashes: Vec<u64> = []
+    let starts: Vec<f64> = []
+    let pos: u64 = 0u64
+    let orig: u64 = 0u64
+    while pos + 8u64 <= n {
+        let start = pos
+        if !(data[start] == 137u8 && data[start + 1u64] == 80u8) { break }
+        let next = find_png_start(data, start + 8u64)
+        let end = if next < 0i64 { n } else { next.to_u64() }
+        match decode_image_rgb(data[start..end]) {
+            .Ok(img) => {
+                let h = average_hash(img)
+                let keep = hashes.len() == 0u64 || hamming64(h, hashes[hashes.len() - 1u64]) > 4u32
+                if keep {
+                    hashes.push(h)
+                    starts.push(orig.to_f64() * interval)
+                    frames.push(VideoFrame { start: 0.0f64, end: 0.0f64, img })
+                }
+            }
+            .Err(_) => {},
+        }
+        orig += 1u64
+        if next < 0i64 { break }
+        pos = next.to_u64()
+    }
+    if frames.len() == 0u64 { return .Err("no frames") }
+    let k: u64 = 0
+    while k < frames.len() {
+        let st = starts[k]
+        let en = if k + 1u64 < frames.len() { starts[k + 1u64] } else { st + interval }
+        frames[k].start = st
+        frames[k].end = en
+        k += 1u64
+    }
+    .Ok(frames)
+}
+
+/// Extracts one video frame at `at_sec` (0-based) as RGB8, long side capped at `max_pixel`, for
+/// the GUI preview pane. Uses ffmpeg's fast input seek and a single PNG frame on stdout.
+pub fn ffmpeg_video_frame(path: str, at_sec: f64, max_pixel: u64) -> Result<ImageRgb, str> needs { std.sys.Process, MacMedia } {
+    let cmd = std.sys.command("ffmpeg")
+    let t_arg = "${at_sec}"
+    let scale_arg = "scale='min(${max_pixel},iw)':'min(${max_pixel},ih)':force_original_aspect_ratio=decrease"
+    for a in ["-v", "error", "-nostdin", "-ss", t_arg, "-i", path.clone(), "-an", "-frames:v", "1", "-vf", scale_arg, "-f", "image2pipe", "-c:v", "png", "-"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.run_bytes(cmd, 67108864u64)? } catch { _ => return .Err("ffmpeg unavailable") }
+    let ok = out.status is std.sys.Exit.Code { code: 0 }
+    if !ok { return .Err("video decode failed") }
+    let raw = out.stdout
+    let data: [u8] = raw.view_of()
+    if data.len < 8u64 { return .Err("no frame") }
+    decode_image_rgb(data)
+}

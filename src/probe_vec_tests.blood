@@ -1,0 +1,280 @@
+/// Regression tests for image sizing and bicubic resizing against Pillow references.
+namespace digup
+
+test "target_size fills the soft-token budget in multiples of 48" {
+    assert target_size(900u64, 1440u64, 280u64) == .Some((624u64, 1008u64))
+    assert target_size(500u64, 800u64, 140u64) == .Some((432u64, 672u64))
+    assert target_size(100u64, 100u64, 70u64) == .Some((384u64, 384u64))
+    assert target_size(0u64, 100u64, 70u64) is .None
+}
+
+test "resize_bicubic matches Pillow on a synthetic gradient" {
+    let src: Vec<u8> = []
+    let y: u64 = 0
+    while y < 9u64 {
+        let x: u64 = 0
+        while x < 12u64 {
+            src.push(((x * 17u64 + y * 3u64) % 256u64).to_u8())
+            src.push(((x * 5u64 + y * 29u64) % 256u64).to_u8())
+            src.push(((x * 11u64 + y * 7u64) % 256u64).to_u8())
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let out = resize_bicubic(src.view_of(), 12u64, 9u64, 6u64, 6u64)
+    let expect: [u8; 108] = [10u8, 11u8, 8u8, 43u8, 20u8, 29u8, 78u8, 31u8, 52u8, 112u8, 41u8, 74u8, 146u8, 51u8, 96u8, 179u8, 60u8, 117u8, 14u8, 53u8, 18u8, 47u8, 62u8, 39u8, 82u8, 73u8, 62u8, 116u8, 83u8, 84u8, 150u8, 93u8, 106u8, 183u8, 102u8, 127u8, 19u8, 98u8, 29u8, 52u8, 107u8, 50u8, 87u8, 118u8, 73u8, 121u8, 128u8, 95u8, 155u8, 138u8, 117u8, 188u8, 147u8, 138u8, 23u8, 140u8, 39u8, 56u8, 149u8, 60u8, 91u8, 160u8, 83u8, 125u8, 170u8, 105u8, 159u8, 180u8, 127u8, 192u8, 194u8, 148u8, 28u8, 185u8, 50u8, 61u8, 194u8, 71u8, 96u8, 210u8, 94u8, 130u8, 226u8, 116u8, 164u8, 239u8, 138u8, 197u8, 200u8, 159u8, 32u8, 227u8, 60u8, 65u8, 243u8, 81u8, 100u8, 163u8, 104u8, 134u8, 83u8, 126u8, 168u8, 102u8, 148u8, 201u8, 61u8, 169u8]
+    assert out.len() == 108u64
+    let i: u64 = 0
+    while i < 108u64 {
+        assert out[i] == expect[i]
+        i += 1u64
+    }
+}
+
+priv fn push_be32(mut dst: Vec<u8>, v: u32) {
+    dst.push(((v >> 24) & 255u32).to_u8())
+    dst.push(((v >> 16) & 255u32).to_u8())
+    dst.push(((v >> 8) & 255u32).to_u8())
+    dst.push((v & 255u32).to_u8())
+}
+
+priv fn push_chunk(mut dst: Vec<u8>, tag: [u8; 4], data: [u8]) {
+    push_be32(mut dst, data.len.to_u32())
+    let i: u64 = 0
+    while i < 4u64 {
+        dst.push(tag[i])
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < data.len {
+        dst.push(data[j])
+        j += 1u64
+    }
+    push_be32(mut dst, 0u32)
+}
+
+test "jpeg_decode_rgb decodes a baseline 8x8 JPEG" {
+    provide { MacMedia } {
+    let jpg: [u8; 662] = [255u8, 216u8, 255u8, 224u8, 0u8, 16u8, 74u8, 70u8, 73u8, 70u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 255u8, 219u8, 0u8, 67u8, 0u8, 3u8, 2u8, 2u8, 3u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 3u8, 3u8, 4u8, 5u8, 8u8, 5u8, 5u8, 4u8, 4u8, 5u8, 10u8, 7u8, 7u8, 6u8, 8u8, 12u8, 10u8, 12u8, 12u8, 11u8, 10u8, 11u8, 11u8, 13u8, 14u8, 18u8, 16u8, 13u8, 14u8, 17u8, 14u8, 11u8, 11u8, 16u8, 22u8, 16u8, 17u8, 19u8, 20u8, 21u8, 21u8, 21u8, 12u8, 15u8, 23u8, 24u8, 22u8, 20u8, 24u8, 18u8, 20u8, 21u8, 20u8, 255u8, 219u8, 0u8, 67u8, 1u8, 3u8, 4u8, 4u8, 5u8, 4u8, 5u8, 9u8, 5u8, 5u8, 9u8, 20u8, 13u8, 11u8, 13u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 255u8, 192u8, 0u8, 17u8, 8u8, 0u8, 8u8, 0u8, 8u8, 3u8, 1u8, 17u8, 0u8, 2u8, 17u8, 1u8, 3u8, 17u8, 1u8, 255u8, 196u8, 0u8, 31u8, 0u8, 0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 255u8, 196u8, 0u8, 181u8, 16u8, 0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8, 1u8, 2u8, 3u8, 0u8, 4u8, 17u8, 5u8, 18u8, 33u8, 49u8, 65u8, 6u8, 19u8, 81u8, 97u8, 7u8, 34u8, 113u8, 20u8, 50u8, 129u8, 145u8, 161u8, 8u8, 35u8, 66u8, 177u8, 193u8, 21u8, 82u8, 209u8, 240u8, 36u8, 51u8, 98u8, 114u8, 130u8, 9u8, 10u8, 22u8, 23u8, 24u8, 25u8, 26u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8, 138u8, 146u8, 147u8, 148u8, 149u8, 150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8, 170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8, 185u8, 186u8, 194u8, 195u8, 196u8, 197u8, 198u8, 199u8, 200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 225u8, 226u8, 227u8, 228u8, 229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 241u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8, 255u8, 196u8, 0u8, 31u8, 1u8, 0u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 255u8, 196u8, 0u8, 181u8, 17u8, 0u8, 2u8, 1u8, 2u8, 4u8, 4u8, 3u8, 4u8, 7u8, 5u8, 4u8, 4u8, 0u8, 1u8, 2u8, 119u8, 0u8, 1u8, 2u8, 3u8, 17u8, 4u8, 5u8, 33u8, 49u8, 6u8, 18u8, 65u8, 81u8, 7u8, 97u8, 113u8, 19u8, 34u8, 50u8, 129u8, 8u8, 20u8, 66u8, 145u8, 161u8, 177u8, 193u8, 9u8, 35u8, 51u8, 82u8, 240u8, 21u8, 98u8, 114u8, 209u8, 10u8, 22u8, 36u8, 52u8, 225u8, 37u8, 241u8, 23u8, 24u8, 25u8, 26u8, 38u8, 39u8, 40u8, 41u8, 42u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8, 130u8, 131u8, 132u8, 133u8, 134u8, 135u8, 136u8, 137u8, 138u8, 146u8, 147u8, 148u8, 149u8, 150u8, 151u8, 152u8, 153u8, 154u8, 162u8, 163u8, 164u8, 165u8, 166u8, 167u8, 168u8, 169u8, 170u8, 178u8, 179u8, 180u8, 181u8, 182u8, 183u8, 184u8, 185u8, 186u8, 194u8, 195u8, 196u8, 197u8, 198u8, 199u8, 200u8, 201u8, 202u8, 210u8, 211u8, 212u8, 213u8, 214u8, 215u8, 216u8, 217u8, 218u8, 226u8, 227u8, 228u8, 229u8, 230u8, 231u8, 232u8, 233u8, 234u8, 242u8, 243u8, 244u8, 245u8, 246u8, 247u8, 248u8, 249u8, 250u8, 255u8, 218u8, 0u8, 12u8, 3u8, 1u8, 0u8, 2u8, 17u8, 3u8, 17u8, 0u8, 63u8, 0u8, 249u8, 143u8, 199u8, 255u8, 0u8, 242u8, 225u8, 255u8, 0u8, 109u8, 63u8, 246u8, 90u8, 253u8, 83u8, 192u8, 207u8, 249u8, 153u8, 127u8, 220u8, 47u8, 253u8, 202u8, 126u8, 215u8, 227u8, 39u8, 252u8, 203u8, 255u8, 0u8, 238u8, 47u8, 254u8, 227u8, 63u8, 255u8, 217u8]
+    match jpeg_decode_rgb(jpg) {
+        .Ok(img) => {
+            assert img.w == 8u64
+            assert img.h == 8u64
+            assert img.rgb.len() == 192u64
+            // Left half is red, right half blue (accounting for JPEG ringing).
+            assert img.rgb[0] > 150u8
+            assert img.rgb[1] < 100u8
+            assert img.rgb[2] < 100u8
+            assert img.rgb[21] < 100u8
+            assert img.rgb[22] < 100u8
+            assert img.rgb[23] > 150u8
+        }
+        .Err(e) => {
+            let _ = dbg("unexpected error: ${e}")
+            assert false
+        }
+    }
+    // decode_image_rgb sniffs the JPEG signature.
+    match decode_image_rgb(jpg) {
+        .Ok(img2) => { assert img2.w == 8u64 }
+        .Err(_) => { assert false }
+    }
+    }
+}
+
+
+priv fn push_u16le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 255u32).to_u8())
+    dst.push(((v >> 8u32) & 255u32).to_u8())
+}
+
+priv fn push_u32le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 255u32).to_u8())
+    dst.push(((v >> 8u32) & 255u32).to_u8())
+    dst.push(((v >> 16u32) & 255u32).to_u8())
+    dst.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_tag(mut dst: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    dst.push(a)
+    dst.push(b)
+    dst.push(c)
+    dst.push(d)
+}
+
+test "decode_wav decodes 16-bit mono PCM" {
+    let wav: Vec<u8> = []
+    push_tag(mut wav, 82u8, 73u8, 70u8, 70u8)
+    push_u32le(mut wav, 44u32)
+    push_tag(mut wav, 87u8, 65u8, 86u8, 69u8)
+    push_tag(mut wav, 102u8, 109u8, 116u8, 32u8)
+    push_u32le(mut wav, 16u32)
+    push_u16le(mut wav, 1u32)
+    push_u16le(mut wav, 1u32)
+    push_u32le(mut wav, 16000u32)
+    push_u32le(mut wav, 32000u32)
+    push_u16le(mut wav, 2u32)
+    push_u16le(mut wav, 16u32)
+    push_tag(mut wav, 100u8, 97u8, 116u8, 97u8)
+    push_u32le(mut wav, 8u32)
+    push_u16le(mut wav, 0u32)
+    push_u16le(mut wav, 16384u32)
+    push_u16le(mut wav, 49152u32)
+    push_u16le(mut wav, 32767u32)
+    match decode_wav(wav.view_of()) {
+        .Ok(v) => {
+            assert v.len() == 4u64
+            assert v[0] == 0.0f32
+            assert v[1] == 0.5f32
+            assert v[2] == -0.5f32
+            assert v[3] > 0.999f32
+        }
+        .Err(e) => {
+            let _ = dbg("decode_wav error: ${e}")
+            assert false
+        }
+    }
+}
+
+test "decode_image_rgb falls back to the image package for progressive JPEG" {
+    provide { MacMedia } {
+    let jpg: [u8; 540] = [255u8, 216u8, 255u8, 224u8, 0u8, 16u8, 74u8, 70u8, 73u8, 70u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, 255u8, 219u8, 0u8, 67u8, 0u8, 3u8, 2u8, 2u8, 3u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 3u8, 3u8, 4u8, 5u8, 8u8, 5u8, 5u8, 4u8, 4u8, 5u8, 10u8, 7u8, 7u8, 6u8, 8u8, 12u8, 10u8, 12u8, 12u8, 11u8, 10u8, 11u8, 11u8, 13u8, 14u8, 18u8, 16u8, 13u8, 14u8, 17u8, 14u8, 11u8, 11u8, 16u8, 22u8, 16u8, 17u8, 19u8, 20u8, 21u8, 21u8, 21u8, 12u8, 15u8, 23u8, 24u8, 22u8, 20u8, 24u8, 18u8, 20u8, 21u8, 20u8, 255u8, 219u8, 0u8, 67u8, 1u8, 3u8, 4u8, 4u8, 5u8, 4u8, 5u8, 9u8, 5u8, 5u8, 9u8, 20u8, 13u8, 11u8, 13u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 255u8, 194u8, 0u8, 17u8, 8u8, 0u8, 8u8, 0u8, 8u8, 3u8, 1u8, 17u8, 0u8, 2u8, 17u8, 1u8, 3u8, 17u8, 1u8, 255u8, 196u8, 0u8, 20u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 7u8, 255u8, 196u8, 0u8, 20u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 6u8, 255u8, 218u8, 0u8, 12u8, 3u8, 1u8, 0u8, 2u8, 16u8, 3u8, 16u8, 0u8, 0u8, 1u8, 49u8, 84u8, 215u8, 255u8, 196u8, 0u8, 21u8, 16u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 255u8, 218u8, 0u8, 8u8, 1u8, 1u8, 0u8, 1u8, 5u8, 2u8, 189u8, 255u8, 196u8, 0u8, 24u8, 17u8, 0u8, 2u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 6u8, 68u8, 130u8, 194u8, 255u8, 218u8, 0u8, 8u8, 1u8, 3u8, 1u8, 1u8, 63u8, 1u8, 114u8, 143u8, 108u8, 159u8, 255u8, 196u8, 0u8, 24u8, 17u8, 0u8, 2u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 6u8, 68u8, 130u8, 194u8, 255u8, 218u8, 0u8, 8u8, 1u8, 2u8, 1u8, 1u8, 63u8, 1u8, 70u8, 147u8, 93u8, 31u8, 255u8, 196u8, 0u8, 22u8, 16u8, 0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 129u8, 255u8, 218u8, 0u8, 8u8, 1u8, 1u8, 0u8, 6u8, 63u8, 2u8, 74u8, 127u8, 255u8, 196u8, 0u8, 22u8, 16u8, 0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 129u8, 240u8, 255u8, 218u8, 0u8, 8u8, 1u8, 1u8, 0u8, 1u8, 63u8, 33u8, 178u8, 63u8, 255u8, 218u8, 0u8, 12u8, 3u8, 1u8, 0u8, 2u8, 0u8, 3u8, 0u8, 0u8, 0u8, 16u8, 63u8, 255u8, 196u8, 0u8, 20u8, 17u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 218u8, 0u8, 8u8, 1u8, 3u8, 1u8, 1u8, 63u8, 16u8, 23u8, 255u8, 196u8, 0u8, 20u8, 17u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 218u8, 0u8, 8u8, 1u8, 2u8, 1u8, 1u8, 63u8, 16u8, 95u8, 255u8, 196u8, 0u8, 20u8, 16u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 218u8, 0u8, 8u8, 1u8, 1u8, 0u8, 1u8, 63u8, 16u8, 103u8, 255u8, 217u8]
+    match decode_image_rgb(jpg) {
+        .Ok(img) => {
+            assert img.w == 8u64
+            assert img.h == 8u64
+            assert img.rgb.len() == 192u64
+            assert img.rgb[0] > 150u8
+            assert img.rgb[2] < 100u8
+            assert img.rgb[21] < 100u8
+            assert img.rgb[23] > 150u8
+        }
+        .Err(e) => {
+            let _ = dbg(e)
+            assert false
+        }
+    }
+    }
+}
+
+test "decode_image_rgb decodes GIF through the image package" {
+    provide { MacMedia } {
+    let gif: [u8; 48] = [71u8, 73u8, 70u8, 56u8, 55u8, 97u8, 4u8, 0u8, 2u8, 0u8, 129u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 44u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 2u8, 0u8, 0u8, 8u8, 9u8, 0u8, 1u8, 0u8, 8u8, 16u8, 64u8, 32u8, 193u8, 128u8, 0u8, 59u8]
+    match decode_image_rgb(gif) {
+        .Ok(img) => {
+            assert img.w == 4u64
+            assert img.h == 2u64
+            assert img.rgb[0] == 255u8
+            assert img.rgb[1] == 0u8
+            assert img.rgb[2] == 0u8
+            assert img.rgb[9] == 0u8
+            assert img.rgb[10] == 0u8
+            assert img.rgb[11] == 255u8
+        }
+        .Err(e) => {
+            let _ = dbg(e)
+            assert false
+        }
+    }
+    }
+}
+
+test "pdf_text extracts text from a minimal PDF" {
+    let pdfb: [u8; 584] = [37u8, 80u8, 68u8, 70u8, 45u8, 49u8, 46u8, 52u8, 10u8, 49u8, 32u8, 48u8, 32u8, 111u8, 98u8, 106u8, 10u8, 60u8, 60u8, 32u8, 47u8, 84u8, 121u8, 112u8, 101u8, 32u8, 47u8, 67u8, 97u8, 116u8, 97u8, 108u8, 111u8, 103u8, 32u8, 47u8, 80u8, 97u8, 103u8, 101u8, 115u8, 32u8, 50u8, 32u8, 48u8, 32u8, 82u8, 32u8, 62u8, 62u8, 10u8, 101u8, 110u8, 100u8, 111u8, 98u8, 106u8, 10u8, 50u8, 32u8, 48u8, 32u8, 111u8, 98u8, 106u8, 10u8, 60u8, 60u8, 32u8, 47u8, 84u8, 121u8, 112u8, 101u8, 32u8, 47u8, 80u8, 97u8, 103u8, 101u8, 115u8, 32u8, 47u8, 75u8, 105u8, 100u8, 115u8, 32u8, 91u8, 51u8, 32u8, 48u8, 32u8, 82u8, 93u8, 32u8, 47u8, 67u8, 111u8, 117u8, 110u8, 116u8, 32u8, 49u8, 32u8, 62u8, 62u8, 10u8, 101u8, 110u8, 100u8, 111u8, 98u8, 106u8, 10u8, 51u8, 32u8, 48u8, 32u8, 111u8, 98u8, 106u8, 10u8, 60u8, 60u8, 32u8, 47u8, 84u8, 121u8, 112u8, 101u8, 32u8, 47u8, 80u8, 97u8, 103u8, 101u8, 32u8, 47u8, 80u8, 97u8, 114u8, 101u8, 110u8, 116u8, 32u8, 50u8, 32u8, 48u8, 32u8, 82u8, 32u8, 47u8, 77u8, 101u8, 100u8, 105u8, 97u8, 66u8, 111u8, 120u8, 32u8, 91u8, 48u8, 32u8, 48u8, 32u8, 50u8, 48u8, 48u8, 32u8, 50u8, 48u8, 48u8, 93u8, 32u8, 47u8, 82u8, 101u8, 115u8, 111u8, 117u8, 114u8, 99u8, 101u8, 115u8, 32u8, 60u8, 60u8, 32u8, 47u8, 70u8, 111u8, 110u8, 116u8, 32u8, 60u8, 60u8, 32u8, 47u8, 70u8, 49u8, 32u8, 52u8, 32u8, 48u8, 32u8, 82u8, 32u8, 62u8, 62u8, 32u8, 62u8, 62u8, 32u8, 47u8, 67u8, 111u8, 110u8, 116u8, 101u8, 110u8, 116u8, 115u8, 32u8, 53u8, 32u8, 48u8, 32u8, 82u8, 32u8, 62u8, 62u8, 10u8, 101u8, 110u8, 100u8, 111u8, 98u8, 106u8, 10u8, 52u8, 32u8, 48u8, 32u8, 111u8, 98u8, 106u8, 10u8, 60u8, 60u8, 32u8, 47u8, 84u8, 121u8, 112u8, 101u8, 32u8, 47u8, 70u8, 111u8, 110u8, 116u8, 32u8, 47u8, 83u8, 117u8, 98u8, 116u8, 121u8, 112u8, 101u8, 32u8, 47u8, 84u8, 121u8, 112u8, 101u8, 49u8, 32u8, 47u8, 66u8, 97u8, 115u8, 101u8, 70u8, 111u8, 110u8, 116u8, 32u8, 47u8, 72u8, 101u8, 108u8, 118u8, 101u8, 116u8, 105u8, 99u8, 97u8, 32u8, 62u8, 62u8, 10u8, 101u8, 110u8, 100u8, 111u8, 98u8, 106u8, 10u8, 53u8, 32u8, 48u8, 32u8, 111u8, 98u8, 106u8, 10u8, 60u8, 60u8, 32u8, 47u8, 76u8, 101u8, 110u8, 103u8, 116u8, 104u8, 32u8, 52u8, 48u8, 32u8, 62u8, 62u8, 10u8, 115u8, 116u8, 114u8, 101u8, 97u8, 109u8, 10u8, 66u8, 84u8, 32u8, 47u8, 70u8, 49u8, 32u8, 49u8, 50u8, 32u8, 84u8, 102u8, 32u8, 50u8, 48u8, 32u8, 49u8, 48u8, 48u8, 32u8, 84u8, 100u8, 32u8, 40u8, 72u8, 101u8, 108u8, 108u8, 111u8, 32u8, 80u8, 68u8, 70u8, 41u8, 32u8, 84u8, 106u8, 32u8, 69u8, 84u8, 10u8, 101u8, 110u8, 100u8, 115u8, 116u8, 114u8, 101u8, 97u8, 109u8, 10u8, 101u8, 110u8, 100u8, 111u8, 98u8, 106u8, 10u8, 120u8, 114u8, 101u8, 102u8, 10u8, 48u8, 32u8, 54u8, 10u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 32u8, 54u8, 53u8, 53u8, 51u8, 53u8, 32u8, 102u8, 32u8, 10u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 57u8, 32u8, 48u8, 48u8, 48u8, 48u8, 48u8, 32u8, 110u8, 32u8, 10u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 53u8, 56u8, 32u8, 48u8, 48u8, 48u8, 48u8, 48u8, 32u8, 110u8, 32u8, 10u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 49u8, 49u8, 53u8, 32u8, 48u8, 48u8, 48u8, 48u8, 48u8, 32u8, 110u8, 32u8, 10u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 50u8, 52u8, 49u8, 32u8, 48u8, 48u8, 48u8, 48u8, 48u8, 32u8, 110u8, 32u8, 10u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8, 51u8, 49u8, 49u8, 32u8, 48u8, 48u8, 48u8, 48u8, 48u8, 32u8, 110u8, 32u8, 10u8, 116u8, 114u8, 97u8, 105u8, 108u8, 101u8, 114u8, 10u8, 60u8, 60u8, 32u8, 47u8, 83u8, 105u8, 122u8, 101u8, 32u8, 54u8, 32u8, 47u8, 82u8, 111u8, 111u8, 116u8, 32u8, 49u8, 32u8, 48u8, 32u8, 82u8, 32u8, 62u8, 62u8, 10u8, 115u8, 116u8, 97u8, 114u8, 116u8, 120u8, 114u8, 101u8, 102u8, 10u8, 52u8, 48u8, 49u8, 10u8, 37u8, 37u8, 69u8, 79u8, 70u8, 10u8]
+    match pdf_text(pdfb) {
+        .Ok(t) => {
+            let _ = dbg(t.clone())
+            assert find_bytes(t, "Hello PDF", 0u64) >= 0i64
+        }
+        .Err(e) => {
+            let _ = dbg(e)
+            assert false
+        }
+    }
+}
+
+/// Builds a solid black RGB PNG of w x h pixels with unfiltered scanlines.
+priv fn make_png(w: u64, h: u64) -> Vec<u8> {
+    let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let ihdr: Vec<u8> = []
+    push_be32(mut ihdr, w.to_u32())
+    push_be32(mut ihdr, h.to_u32())
+    ihdr.push(8u8)
+    ihdr.push(2u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    push_chunk(mut png, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+    let raw: Vec<u8> = []
+    let y: u64 = 0
+    while y < h {
+        raw.push(0u8)
+        let x: u64 = 0
+        while x < w * 3u64 {
+            raw.push(0u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let z = std.compress.deflate.deflate_zlib(raw.view_of())
+    push_chunk(mut png, [73u8, 68u8, 65u8, 84u8], z.view_of())
+    push_chunk(mut png, [73u8, 69u8, 78u8, 68u8], [])
+    png
+}
+
+test "prepare_image_png caps the long side and rejects small pictures" {
+    let png = make_png(8u64, 4u64)
+    match prepare_image_png(png.view_of(), 64u64, 1u64) {
+        .Ok(img) => {
+            assert img.w == 8u64
+            assert img.h == 4u64
+        }
+        .Err(_) => { assert false }
+    }
+    match prepare_image_png(png.view_of(), 4u64, 1u64) {
+        .Ok(img) => {
+            assert img.w == 4u64
+            assert img.h == 2u64
+        }
+        .Err(_) => { assert false }
+    }
+    match prepare_image_png(png.view_of(), 64u64, 9u64) {
+        .Ok(_) => { assert false }
+        .Err(why) => { assert why == "image too small" }
+    }
+}
+
+test "png_decode_rgb decodes a minimal RGB PNG" {
+    let png: Vec<u8> = []
+    png.push(137u8)
+    png.push(80u8)
+    png.push(78u8)
+    png.push(71u8)
+    png.push(13u8)
+    png.push(10u8)
+    png.push(26u8)
+    png.push(10u8)
+    let ihdr: [u8; 13] = [0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8]
+    push_chunk(mut png, [73u8, 72u8, 68u8, 82u8], ihdr)
+    let raw: [u8; 7] = [0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8]
+    let z = std.compress.deflate.deflate_zlib(raw)
+    push_chunk(mut png, [73u8, 68u8, 65u8, 84u8], z.view_of())
+    push_chunk(mut png, [73u8, 69u8, 78u8, 68u8], [])
+    match png_decode_rgb(png.view_of()) {
+        .Ok(img) => {
+            assert img.w == 2u64
+            assert img.h == 1u64
+            assert img.rgb.len() == 6u64
+            assert img.rgb[0] == 255u8
+            assert img.rgb[1] == 0u8
+            assert img.rgb[2] == 0u8
+            assert img.rgb[3] == 0u8
+            assert img.rgb[4] == 255u8
+            assert img.rgb[5] == 0u8
+        }
+        .Err(e) => {
+            let _ = dbg("unexpected error: ${e}")
+            assert false
+        }
+    }
+}

@@ -7,3 +7,5 @@ models/
 *.sqlite-shm
 .probe/
 .package*.blood-tmp-*
+.rpi
+*.tmp

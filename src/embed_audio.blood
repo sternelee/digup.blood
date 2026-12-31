@@ -1,0 +1,693 @@
+/// Audio path for EmbeddingGemma 2: WAV decoding, the gemma4a log-mel front end, the
+/// 12-layer Conformer audio tower (subsampling conv stack, chunked local attention with
+/// sinusoidal RPE, causal depthwise conv, clamped linears) and the mixed text+audio sequence.
+/// A port of llama.cpp's tools/mtmd/models/gemma4a.cpp and mtmd-audio.cpp preprocessing.
+namespace digup
+
+pub struct AudioMel { pub data: Vec<f32>, pub n_len: u64 }
+pub struct AudioEmbed { pub rows: Vec<f32>, pub n_tokens: u64 }
+
+/// Decodes a RIFF/WAVE PCM file (8/16/24/32-bit integer or 32-bit float, any channel count)
+/// to 16 kHz mono f32 samples, truncated to the model's 30 second window.
+pub fn decode_wav(bytes: [u8]) -> Result<Vec<f32>, str> {
+    let n = bytes.len
+    if n < 44u64 || le_u32(bytes, 0u64) != 0x46464952u32 || le_u32(bytes, 8u64) != 0x45564157u32 {
+        return .Err("not a WAV")
+    }
+    let mut_pos: u64 = 12u64
+    let fmt: u64 = 0u64
+    let channels: u64 = 0u64
+    let rate: u64 = 0u64
+    let bits: u64 = 0u64
+    let data_off: u64 = 0u64
+    let data_len: u64 = 0u64
+    while mut_pos + 8u64 <= n {
+        let id = le_u32(bytes, mut_pos)
+        let sz = le_u32(bytes, mut_pos + 4u64).to_u64()
+        let body = mut_pos + 8u64
+        if body + sz > n { return .Err("truncated WAV chunk") }
+        if id == 0x20746d66u32 {
+            if sz < 16u64 { return .Err("bad WAV fmt chunk") }
+            fmt = le_u16(bytes, body).to_u64()
+            channels = le_u16(bytes, body + 2u64).to_u64()
+            rate = le_u32(bytes, body + 4u64).to_u64()
+            bits = le_u16(bytes, body + 14u64).to_u64()
+        } else if id == 0x61746164u32 {
+            data_off = body
+            data_len = sz
+        }
+        mut_pos = body + sz + (sz & 1u64)
+    }
+    if fmt == 0u64 || channels == 0u64 || rate == 0u64 || data_len == 0u64 { return .Err("WAV missing fmt or data") }
+    let bps = bits / 8u64
+    if bps == 0u64 { return .Err("bad WAV sample size") }
+    let is_float = fmt == 3u64
+    let is_pcm = fmt == 1u64
+    if !is_float && !is_pcm { return .Err("unsupported WAV encoding") }
+    if (is_float && bits != 32u64) || (is_pcm && bits != 8u64 && bits != 16u64 && bits != 24u64 && bits != 32u64) {
+        return .Err("unsupported WAV sample size")
+    }
+    let frame_bytes = channels * bps
+    let n_frames = data_len / frame_bytes
+    if n_frames == 0u64 { return .Err("empty WAV") }
+    let raw: Vec<f32> = Vec.with_capacity(n_frames)
+    let f: u64 = 0
+    while f < n_frames {
+        let base = data_off + f * frame_bytes
+        let acc: f64 = 0.0
+        let c: u64 = 0
+        while c < channels {
+            let p = base + c * bps
+            let v: f64 = if is_float {
+                le_f32(bytes, p).to_f64()
+            } else if bits == 8u64 {
+                (bytes[p].to_f64() - 128.0) / 128.0
+            } else if bits == 16u64 {
+                let u = le_u16(bytes, p).to_i64()
+                let s = if u >= 32768i64 { u - 65536i64 } else { u }
+                s.to_f64() / 32768.0
+            } else if bits == 24u64 {
+                let u = bytes[p].to_i64() | (bytes[p + 1u64].to_i64() << 8) | (bytes[p + 2u64].to_i64() << 16)
+                let s = if u >= 8388608i64 { u - 16777216i64 } else { u }
+                s.to_f64() / 8388608.0
+            } else {
+                let u = le_u32(bytes, p).to_i64()
+                let s = if u >= 2147483648i64 { u - 4294967296i64 } else { u }
+                s.to_f64() / 2147483648.0
+            }
+            acc += v
+            c += 1u64
+        }
+        raw.push((acc / channels.to_f64()).to_f32())
+        f += 1u64
+    }
+    .Ok(resample_to_16k(raw, rate))
+}
+
+/// Resamples mono f32 samples from rate Hz to 16 kHz with linear interpolation.
+priv fn resample_to_16k(raw: Vec<f32>, rate: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n_frames = raw.len()
+    if rate == 16000u64 {
+        let k: u64 = 0
+        while k < n_frames {
+            out.push(raw[k])
+            k += 1u64
+        }
+        return out
+    }
+    let out_len0 = (n_frames.to_f64() * 16000.0 / rate.to_f64()).to_i64()
+    let out_len = if out_len0 < 1i64 { 1u64 } else { out_len0.to_u64() }
+    let i: u64 = 0
+    while i < out_len {
+        let pos = i.to_f64() * rate.to_f64() / 16000.0
+        let i0 = pos.to_u64()
+        let frac = (pos - i0.to_f64()).to_f32()
+        let a = if i0 < n_frames { raw[i0] } else { raw[n_frames - 1u64] }
+        let i1 = if i0 + 1u64 < n_frames { i0 + 1u64 } else { n_frames - 1u64 }
+        let b = raw[i1]
+        out.push(a + (b - a) * frac)
+        i += 1u64
+    }
+    out
+}
+
+/// Decodes FLAC bytes to 16 kHz mono f32 via the flac package.
+pub fn decode_flac(bytes: [u8]) -> Result<Vec<f32>, str> {
+    let audio = try { flac.decode(bytes, 268435456u64)? } catch { _ => return .Err("unreadable FLAC") }
+    let fmt = audio.format
+    let rate = fmt.sample_rate.to_u64()
+    let ch = fmt.channels.to_u64()
+    let bits = fmt.bits_per_sample.to_u64()
+    if ch == 0u64 || rate == 0u64 || bits < 1u64 || bits > 32u64 { return .Err("bad FLAC format") }
+    let bps = (bits + 7u64) / 8u64
+    let pcm = audio.pcm_le
+    let p = pcm.view_of()
+    let frame_bytes = ch * bps
+    let n_frames = pcm.len() / frame_bytes
+    let scale = std.f64.pow(2.0f64, (bits - 1u64).to_f64())
+    let raw: Vec<f32> = Vec.with_capacity(n_frames)
+    let f: u64 = 0
+    while f < n_frames {
+        let base = f * frame_bytes
+        let acc: f64 = 0.0f64
+        let c: u64 = 0
+        while c < ch {
+            let q = base + c * bps
+            let u: i64 = if bps == 1u64 {
+                let x0 = p[q].to_i64()
+                if x0 >= 128i64 { x0 - 256i64 } else { x0 }
+            } else if bps == 2u64 {
+                let x = p[q].to_i64() | (p[q + 1u64].to_i64() << 8)
+                if x >= 32768i64 { x - 65536i64 } else { x }
+            } else if bps == 3u64 {
+                let x = p[q].to_i64() | (p[q + 1u64].to_i64() << 8) | (p[q + 2u64].to_i64() << 16)
+                if x >= 8388608i64 { x - 16777216i64 } else { x }
+            } else {
+                let x = p[q].to_i64() | (p[q + 1u64].to_i64() << 8) | (p[q + 2u64].to_i64() << 16) | (p[q + 3u64].to_i64() << 24)
+                if x >= 2147483648i64 { x - 4294967296i64 } else { x }
+            }
+            acc += u.to_f64() / scale
+            c += 1u64
+        }
+        raw.push((acc / ch.to_f64()).to_f32())
+        f += 1u64
+    }
+    .Ok(resample_to_16k(raw, rate))
+}
+
+/// Decodes a WAV or FLAC file to 16 kHz mono f32 samples (the model's audio input).
+pub fn decode_audio(bytes: [u8]) -> Result<Vec<f32>, str> {
+    if bytes.len >= 4u64 && bytes[0] == 102u8 && bytes[1] == 76u8 && bytes[2] == 97u8 && bytes[3] == 67u8 {
+        return decode_flac(bytes)
+    }
+    decode_wav(bytes)
+}
+
+priv fn hz_to_mel_htk(f: f64) -> f64 {
+    2595.0f64 * std.f64.log10(1.0f64 + f / 700.0f64)
+}
+
+priv fn mel_to_hz_htk(m: f64) -> f64 {
+    700.0f64 * (std.f64.pow(10.0f64, m / 2595.0f64) - 1.0f64)
+}
+
+///gemma4a per-frame mel filters and trig tables, built once per call.
+/// Computes the gemma4a log-mel spectrogram: 128 HTK mel bins, 512-point DFT over a 320-sample
+/// periodic Hann window (hop 160) zero-padded to 512, magnitude mel energies, and
+/// ln(max(x, 0.001)). Returns frames time-major [n_len][128], the layout the tower takes.
+pub fn audio_mel(samples: [f32]) -> Result<AudioMel, str> {
+    let n_samples = samples.len
+    let win: u64 = 320u64
+    let hop: u64 = 160u64
+    let fft: u64 = 512u64
+    let n_mel: u64 = 128u64
+    let n_bins: u64 = 257u64
+    let pad_left: u64 = 80u64 + 80u64
+    if n_samples + pad_left < win + 1u64 { return .Err("audio too short") }
+    let pt_frames = (n_samples + pad_left - (win + 1u64)) / hop + 1u64
+    let n_pad_needed = (pt_frames - 1u64) * hop + fft
+    let extra = if n_pad_needed > n_samples { n_pad_needed - n_samples } else { 0u64 }
+    let total_pad = if extra > pad_left { extra } else { pad_left }
+    let padded_len = total_pad + n_samples
+    if padded_len < fft { return .Err("audio too short") }
+    let n_len0 = (padded_len - fft) / hop + 1u64
+    let n_len = if n_len0 < pt_frames { n_len0 } else { pt_frames }
+    if n_len == 0u64 { return .Err("audio too short") }
+    // periodic Hann over 320 samples, zero-padded to 512.
+    let hann: buf<f32> = std.buf.filled(fft, 0.0f32)
+    let hi: u64 = 0
+    while hi < win {
+        let ang = 6.283185307179586f64 * hi.to_f64() / win.to_f64()
+        hann.set(hi, (0.5f64 - 0.5f64 * std.f64.cos(ang)).to_f32())
+        hi += 1u64
+    }
+    // DFT twiddle tables over 512 points.
+    let cos_tab: buf<f32> = std.buf.filled(fft, 0.0f32)
+    let sin_tab: buf<f32> = std.buf.filled(fft, 0.0f32)
+    let ti: u64 = 0
+    while ti < fft {
+        let ang = 6.283185307179586f64 * ti.to_f64() / fft.to_f64()
+        cos_tab.set(ti, std.f64.cos(ang).to_f32())
+        sin_tab.set(ti, std.f64.sin(ang).to_f32())
+        ti += 1u64
+    }
+    // HTK mel filterbank [n_mel][n_bins], fmin 0, fmax 8000, no area norm.
+    let filt: buf<f32> = std.buf.filled(n_mel * n_bins, 0.0f32)
+    let m_lo = hz_to_mel_htk(0.0f64)
+    let m_hi = hz_to_mel_htk(8000.0f64)
+    let step = 16000.0f64 / fft.to_f64()
+    let m: u64 = 0
+    while m < n_mel {
+        let fl = mel_to_hz_htk(m_lo + (m_hi - m_lo) * (m.to_f64() / 129.0f64))
+        let fc = mel_to_hz_htk(m_lo + (m_hi - m_lo) * ((m + 1u64).to_f64() / 129.0f64))
+        let fr = mel_to_hz_htk(m_lo + (m_hi - m_lo) * ((m + 2u64).to_f64() / 129.0f64))
+        let dl0 = fc - fl
+        let dr0 = fr - fc
+        let dl = if dl0 > 1e-30f64 { dl0 } else { 1e-30f64 }
+        let dr = if dr0 > 1e-30f64 { dr0 } else { 1e-30f64 }
+        let k: u64 = 0
+        while k < n_bins {
+            let f = k.to_f64() * step
+            let w: f64 = if f >= fl && f <= fc {
+                (f - fl) / dl
+            } else if f > fc && f <= fr {
+                (fr - f) / dr
+            } else { 0.0f64 }
+            filt.set(m * n_bins + k, w.to_f32())
+            k += 1u64
+        }
+        m += 1u64
+    }
+    let out: Vec<f32> = Vec.with_capacity(n_len * n_mel)
+    let wf: buf<f32> = std.buf.filled(win, 0.0f32)
+    let mag: buf<f32> = std.buf.filled(n_bins, 0.0f32)
+    let t: u64 = 0
+    while t < n_len {
+        // Windowed 320-sample frame; samples outside the signal are zeros.
+        let j: u64 = 0
+        while j < win {
+            let p = t * hop + j
+            let s: f32 = if p >= pad_left && p < pad_left + n_samples { samples[p - pad_left] } else { 0.0f32 }
+            wf.set(j, s * hann.get(j))
+            j += 1u64
+        }
+        let k2: u64 = 0
+        while k2 < n_bins {
+            let re: f32 = 0.0f32
+            let im: f32 = 0.0f32
+            let j2: u64 = 0
+            while j2 < win {
+                let q = (j2 * k2) & 511u64
+                let x = wf.get(j2)
+                re += x * cos_tab.get(q)
+                im += x * sin_tab.get(q)
+                j2 += 1u64
+            }
+            mag.set(k2, std.f32.sqrt(re * re + im * im))
+            k2 += 1u64
+        }
+        let m2: u64 = 0
+        while m2 < n_mel {
+            let sum: f64 = 0.0f64
+            let k3: u64 = 0
+            while k3 < n_bins {
+                sum += mag.get(k3).to_f64() * filt.get(m2 * n_bins + k3).to_f64()
+                k3 += 1u64
+            }
+            let v = if sum > 0.001f64 { sum } else { 0.001f64 }
+            out.push(std.f64.ln(v).to_f32())
+            m2 += 1u64
+        }
+        t += 1u64
+    }
+    .Ok(AudioMel { data: out, n_len })
+}
+
+priv fn audio_tensor_f32(g: Gguf, name: str, n: u64) -> buf<f32> {
+    let off = tensor_offset(g, name)
+    let b: [u8] = g.bytes
+    let out: buf<f32> = std.buf.filled(n, 0.0f32)
+    let i: u64 = 0
+    while i < n {
+        out.set(i, le_f32(b, off + i * 4u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn audio_scalar(g: Gguf, name: str) -> f32 {
+    let off = tensor_offset(g, name)
+    le_f32(g.bytes, off)
+}
+
+/// y = clamp(W * clamp(x, input_min, input_max), output_min, output_max) using the f32 cache.
+priv fn audio_linear_clamped(mp: Mmproj, cache: WeightCache, base: str, x: buf<f32>, n_rows: u64, n_in: u64, n_out: u64, mut y: buf<f32>) needs { std.tasks.Tasks } {
+    let in_min = audio_scalar(mp.g, "${base}.input_min")
+    let in_max = audio_scalar(mp.g, "${base}.input_max")
+    let out_min = audio_scalar(mp.g, "${base}.output_min")
+    let out_max = audio_scalar(mp.g, "${base}.output_max")
+    let xc: buf<f32> = std.buf.filled(n_rows * n_in, 0.0f32)
+    let n = n_rows * n_in
+    let i: u64 = 0
+    while i < n {
+        let v = x.get(i)
+        xc.set(i, if v < in_min { in_min } else if v > in_max { in_max } else { v })
+        i += 1u64
+    }
+    linear_cached_par(cache, "${base}.weight", xc, n_rows, n_in, n_out, mut y)
+    let n2 = n_rows * n_out
+    let j: u64 = 0
+    while j < n2 {
+        let v = y.get(j)
+        y.set(j, if v < out_min { out_min } else if v > out_max { out_max } else { v })
+        j += 1u64
+    }
+}
+
+/// 3x3 stride-2 zero-padded conv (kernel layout [OC][C][3][3]) over (time H, mel W, C),
+/// followed by LayerNorm over output channels (eps 1e-6) and ReLU. Returns (OH, OW).
+priv fn audio_conv_ln_relu(x: [f32], H: u64, W: u64, C: u64, kernel: [f32], OC: u64, norm_w: [f32], mut out: buf<f32>) -> (u64, u64) {
+    let OH = (H + 2u64 - 3u64) / 2u64 + 1u64
+    let OW = (W + 2u64 - 3u64) / 2u64 + 1u64
+    let K = 9u64 * C
+    let patch: buf<f32> = std.buf.filled(K, 0.0f32)
+    let oh: u64 = 0
+    while oh < OH {
+        let ow: u64 = 0
+        while ow < OW {
+            let ky: u64 = 0
+            while ky < 3u64 {
+                let sy = (oh * 2u64 + ky).to_i64() - 1i64
+                let kx: u64 = 0
+                while kx < 3u64 {
+                    let sx = (ow * 2u64 + kx).to_i64() - 1i64
+                    let valid = sy >= 0i64 && sy < H.to_i64() && sx >= 0i64 && sx < W.to_i64()
+                    let ic: u64 = 0
+                    while ic < C {
+                        let v: f32 = if valid { x[((sy.to_u64() * W + sx.to_u64()) * C) + ic] } else { 0.0f32 }
+                        patch.set(kx + 3u64 * ky + 9u64 * ic, v)
+                        ic += 1u64
+                    }
+                    kx += 1u64
+                }
+                ky += 1u64
+            }
+            let base = (oh * OW + ow) * OC
+            let oc: u64 = 0
+            while oc < OC {
+                out.set(base + oc, dot_f32(kernel, oc * K, patch.slice(0, K), 0u64, K))
+                oc += 1u64
+            }
+            let sum: f64 = 0.0f64
+            let oc2: u64 = 0
+            while oc2 < OC {
+                sum += out.get(base + oc2).to_f64()
+                oc2 += 1u64
+            }
+            let mean = sum / OC.to_f64()
+            let sq: f64 = 0.0f64
+            let oc3: u64 = 0
+            while oc3 < OC {
+                let dv = out.get(base + oc3).to_f64() - mean
+                sq += dv * dv
+                oc3 += 1u64
+            }
+            let inv = 1.0f32 / std.f32.sqrt((sq / OC.to_f64() + 0.000001f64).to_f32())
+            let mean_f = mean.to_f32()
+            let oc4: u64 = 0
+            while oc4 < OC {
+                let v = (out.get(base + oc4) - mean_f) * inv * norm_w[oc4]
+                out.set(base + oc4, if v > 0.0f32 { v } else { 0.0f32 })
+                oc4 += 1u64
+            }
+            ow += 1u64
+        }
+        oh += 1u64
+    }
+    (OH, OW)
+}
+
+/// One Conformer FFN half-step: RMSNorm, clamped up 1024->4096, SiLU, clamped down 4096->1024,
+/// post RMSNorm. Writes the result into out (caller adds it scaled by 0.5).
+priv fn audio_ffn(mp: Mmproj, cache: WeightCache, norm_name: str, up_base: str, down_base: str, post_name: str, x_in: buf<f32>, n_pos: u64, mut out: buf<f32>) needs { std.tasks.Tasks } {
+    let t: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    rms_norm_blocks(mp.g, tensor_offset(mp.g, norm_name), true, x_in, n_pos, 1u64, 1024u64, mut t)
+    let up: buf<f32> = std.buf.filled(n_pos * 4096u64, 0.0f32)
+    audio_linear_clamped(mp, cache, up_base, t, n_pos, 1024u64, 4096u64, mut up)
+    let n = n_pos * 4096u64
+    let i: u64 = 0
+    while i < n {
+        let v = up.get(i)
+        up.set(i, v / (1.0f32 + std.f32.exp(-v)))
+        i += 1u64
+    }
+    let down: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    audio_linear_clamped(mp, cache, down_base, up, n_pos, 4096u64, 1024u64, mut down)
+    rms_norm_blocks(mp.g, tensor_offset(mp.g, post_name), true, down, n_pos, 1u64, 1024u64, mut out)
+}
+
+/// Chunked local self-attention with sinusoidal relative position bias (chunk 12, past 12,
+/// 13 relative positions, softcap 50). Writes the post-normed attention output into out.
+priv fn audio_attn_block(mp: Mmproj, cache: WeightCache, pre: str, residual: buf<f32>, n_pos: u64, pos_emb: buf<f32>, mut out: buf<f32>) needs { std.tasks.Tasks } {
+    let ca: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}attn_pre_norm.weight"), true, residual, n_pos, 1u64, 1024u64, mut ca)
+    let q_raw: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    let k_raw: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    let v_raw: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    audio_linear_clamped(mp, cache, "${pre}attn_q", ca, n_pos, 1024u64, 1024u64, mut q_raw)
+    audio_linear_clamped(mp, cache, "${pre}attn_k", ca, n_pos, 1024u64, 1024u64, mut k_raw)
+    audio_linear_clamped(mp, cache, "${pre}attn_v", ca, n_pos, 1024u64, 1024u64, mut v_raw)
+    let pds = audio_tensor_f32(mp.g, "${pre}per_dim_scale.weight", 128u64)
+    let C = 12u64
+    let P = 12u64
+    let S = 24u64
+    let B = (n_pos + C - 1u64) / C
+    let Np = B * C
+    let q_scale = (1.0f64 / std.f64.sqrt(128.0f64) / std.f64.ln(2.0f64)).to_f32()
+    let k_scale = (std.f64.ln(1.0f64 + std.f64.exp(1.0f64)) / std.f64.ln(2.0f64)).to_f32()
+    let qpad: buf<f32> = std.buf.filled(Np * 1024u64, 0.0f32)
+    let kpad: buf<f32> = std.buf.filled(S * B * 1024u64, 0.0f32)
+    let vpad: buf<f32> = std.buf.filled(S * B * 1024u64, 0.0f32)
+    let t: u64 = 0
+    while t < n_pos {
+        let j: u64 = 0
+        while j < 1024u64 {
+            let d = j & 127u64
+            let h = j / 128u64
+            qpad.set(t * 1024u64 + j, q_raw.get(t * 1024u64 + h * 128u64 + d) * q_scale * pds.get(d))
+            kpad.set((P + t) * 1024u64 + j, k_raw.get(t * 1024u64 + j) * k_scale)
+            vpad.set((P + t) * 1024u64 + j, v_raw.get(t * 1024u64 + j))
+            j += 1u64
+        }
+        t += 1u64
+    }
+    let rproj: buf<f32> = std.buf.filled(13u64 * 1024u64, 0.0f32)
+    linear_cached_par(cache, "${pre}attn_k_rel.weight", pos_emb, 13u64, 1024u64, 1024u64, mut rproj)
+    let qps: [f32] = qpad.slice(0, qpad.len())
+    let kps: [f32] = kpad.slice(0, kpad.len())
+    let vps: [f32] = vpad.slice(0, vpad.len())
+    let rps: [f32] = rproj.slice(0, rproj.len())
+    let xatt: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    let scores: buf<f32> = std.buf.filled(S, 0.0f32)
+    let b: u64 = 0
+    while b < B {
+        let q: u64 = 0
+        while q < C {
+            let gq = b * C + q
+            if gq < n_pos {
+                let h2: u64 = 0
+                while h2 < 8u64 {
+                    let qoff = gq * 1024u64 + h2 * 128u64
+                    let s: u64 = 0
+                    while s < S {
+                        let gk = (b * C).to_i64() - P.to_i64() + s.to_i64()
+                        let valid = gk >= 0i64 && gk < n_pos.to_i64() && gk <= gq.to_i64() && (gq.to_i64() - gk) < P.to_i64()
+                        if valid {
+                            let koff = (b * C + s) * 1024u64 + h2 * 128u64
+                            let content = dot_f32(qps, qoff, kps, koff, 128u64)
+                            let rel: f32 = if s >= q && (s - q) < 13u64 { dot_f32(qps, qoff, rps, (s - q) * 1024u64 + h2 * 128u64, 128u64) } else { 0.0f32 }
+                            let raw = content + rel
+                            scores.set(s, std.f32.tanh(raw / 50.0f32) * 50.0f32)
+                        } else {
+                            scores.set(s, -1.0e9f32)
+                        }
+                        s += 1u64
+                    }
+                    let mx: f32 = -1.0e30f32
+                    let s2: u64 = 0
+                    while s2 < S {
+                        let v = scores.get(s2)
+                        if v > mx { mx = v }
+                        s2 += 1u64
+                    }
+                    let sum: f32 = 0.0f32
+                    let s3: u64 = 0
+                    while s3 < S {
+                        let e = std.f32.exp(scores.get(s3) - mx)
+                        scores.set(s3, e)
+                        sum += e
+                        s3 += 1u64
+                    }
+                    let inv = 1.0f32 / sum
+                    let d2: u64 = 0
+                    while d2 < 128u64 {
+                        let acc: f32 = 0.0f32
+                        let s4: u64 = 0
+                        while s4 < S {
+                            let w = scores.get(s4) * inv
+                            if w > 0.0f32 {
+                                let voff = (b * C + s4) * 1024u64 + h2 * 128u64
+                                acc += w * vps[voff + d2]
+                            }
+                            s4 += 1u64
+                        }
+                        xatt.set(gq * 1024u64 + h2 * 128u64 + d2, acc)
+                        d2 += 1u64
+                    }
+                    h2 += 1u64
+                }
+            }
+            q += 1u64
+        }
+        b += 1u64
+    }
+    let xo: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    audio_linear_clamped(mp, cache, "${pre}attn_out", xatt, n_pos, 1024u64, 1024u64, mut xo)
+    let xp: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}attn_post_norm.weight"), true, xo, n_pos, 1u64, 1024u64, mut xp)
+    let k: u64 = 0
+    while k < n_pos * 1024u64 {
+        out.set(k, xp.get(k))
+        k += 1u64
+    }
+}
+
+/// Runs the gemma4a audio tower on 16 kHz mono samples and returns projected 512-d rows.
+pub fn audio_embed(mp: Mmproj, cache: WeightCache, samples: [f32]) -> Result<AudioEmbed, str> needs { std.tasks.Tasks } {
+    let n_use = if samples.len > 480000u64 { 480000u64 } else { samples.len }
+    let mel = match audio_mel(samples[0u64..n_use]) { .Ok(m) => m, .Err(e) => return .Err(e) }
+    let n_len = mel.n_len
+    let n1 = (n_len + 2u64 - 3u64) / 2u64 + 1u64
+    let n2 = (n1 + 2u64 - 3u64) / 2u64 + 1u64
+    let conv0_w = audio_tensor_f32(mp.g, "a.conv1d.0.weight", 1152u64)
+    let conv0_n = audio_tensor_f32(mp.g, "a.conv1d.0.norm.weight", 128u64)
+    let conv1_w = audio_tensor_f32(mp.g, "a.conv1d.1.weight", 36864u64)
+    let conv1_n = audio_tensor_f32(mp.g, "a.conv1d.1.norm.weight", 32u64)
+    let conv0: buf<f32> = std.buf.filled(n1 * 64u64 * 128u64, 0.0f32)
+    let d0 = audio_conv_ln_relu(mel.data.view_of(), n_len, 128u64, 1u64, conv0_w.slice(0, 1152u64), 128u64, conv0_n.slice(0, 128u64), mut conv0)
+    let conv1: buf<f32> = std.buf.filled(n2 * 32u64 * 32u64, 0.0f32)
+    let d1 = audio_conv_ln_relu(conv0.slice(0, conv0.len()), d0.0, d0.1, 128u64, conv1_w.slice(0, 36864u64), 32u64, conv1_n.slice(0, 32u64), mut conv1)
+    let n_pos = d1.0
+    let tokens: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    let h: u64 = 0
+    while h < n_pos {
+        let w: u64 = 0
+        while w < 32u64 {
+            let c: u64 = 0
+            while c < 32u64 {
+                tokens.set(h * 1024u64 + c + 32u64 * w, conv1.get((h * 32u64 + w) * 32u64 + c))
+                c += 1u64
+            }
+            w += 1u64
+        }
+        h += 1u64
+    }
+    let mut_x: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+    linear_cached_par(cache, "a.input_projection.weight", tokens, n_pos, 1024u64, 1024u64, mut mut_x)
+    // Sinusoidal RPE: 13 positions, distance 12..0.
+    let pos_emb: buf<f32> = std.buf.filled(13u64 * 1024u64, 0.0f32)
+    let log_inc = std.f64.ln(10000.0f64) / 511.0f64
+    let p: u64 = 0
+    while p < 13u64 {
+        let position = (12u64 - p).to_f64()
+        let i: u64 = 0
+        while i < 512u64 {
+            let inv_ts = std.f64.exp(-i.to_f64() * log_inc)
+            let scaled = position * inv_ts
+            pos_emb.set(p * 1024u64 + i, std.f64.sin(scaled).to_f32())
+            pos_emb.set(p * 1024u64 + i + 512u64, std.f64.cos(scaled).to_f32())
+            i += 1u64
+        }
+        p += 1u64
+    }
+    let il: u64 = 0
+    while il < 12u64 {
+        let pre = "a.blk.${il}."
+        let residual = mut_x
+        let ffn1: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        audio_ffn(mp, cache, "${pre}ffn_norm.weight", "${pre}ffn_up", "${pre}ffn_down", "${pre}ffn_post_norm.weight", residual, n_pos, mut ffn1)
+        let nn = n_pos * 1024u64
+        let i1: u64 = 0
+        while i1 < nn {
+            residual.set(i1, residual.get(i1) + 0.5f32 * ffn1.get(i1))
+            i1 += 1u64
+        }
+        let att: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        audio_attn_block(mp, cache, pre, residual, n_pos, pos_emb, mut att)
+        let i2: u64 = 0
+        while i2 < nn {
+            residual.set(i2, residual.get(i2) + att.get(i2))
+            i2 += 1u64
+        }
+        // Convolution module: pre-norm, pw1 + GLU, causal depthwise conv (kernel 5), post-norm,
+        // SiLU, pw2.
+        let cc: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}conv_norm.weight"), true, residual, n_pos, 1u64, 1024u64, mut cc)
+        let pw1: buf<f32> = std.buf.filled(n_pos * 2048u64, 0.0f32)
+        audio_linear_clamped(mp, cache, "${pre}conv_pw1", cc, n_pos, 1024u64, 2048u64, mut pw1)
+        let z: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        let t1: u64 = 0
+        while t1 < n_pos {
+            let c2: u64 = 0
+            while c2 < 1024u64 {
+                let a = pw1.get(t1 * 2048u64 + c2)
+                let g = pw1.get(t1 * 2048u64 + 1024u64 + c2)
+                z.set(t1 * 1024u64 + c2, a / (1.0f32 + std.f32.exp(-g)))
+                c2 += 1u64
+            }
+            t1 += 1u64
+        }
+        let dw_w = audio_tensor_f32(mp.g, "${pre}conv_dw.weight", 5120u64)
+        let dw: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        let t2: u64 = 0
+        while t2 < n_pos {
+            let c3: u64 = 0
+            while c3 < 1024u64 {
+                let acc: f32 = 0.0f32
+                let jj: u64 = 0
+                while jj < 5u64 {
+                    let src_i = t2.to_i64() + jj.to_i64() - 4i64
+                    if src_i >= 0i64 && src_i < n_pos.to_i64() {
+                        acc += dw_w.get(c3 * 5u64 + jj) * z.get(src_i.to_u64() * 1024u64 + c3)
+                    }
+                    jj += 1u64
+                }
+                dw.set(t2 * 1024u64 + c3, acc)
+                c3 += 1u64
+            }
+            t2 += 1u64
+        }
+        let dwn: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}norm_conv.weight"), true, dw, n_pos, 1u64, 1024u64, mut dwn)
+        let i3: u64 = 0
+        while i3 < nn {
+            let v = dwn.get(i3)
+            dwn.set(i3, v / (1.0f32 + std.f32.exp(-v)))
+            i3 += 1u64
+        }
+        let cpw2: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        audio_linear_clamped(mp, cache, "${pre}conv_pw2", dwn, n_pos, 1024u64, 1024u64, mut cpw2)
+        let i4: u64 = 0
+        while i4 < nn {
+            residual.set(i4, residual.get(i4) + cpw2.get(i4))
+            i4 += 1u64
+        }
+        let ffn2: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        audio_ffn(mp, cache, "${pre}ffn_norm_1.weight", "${pre}ffn_up_1", "${pre}ffn_down_1", "${pre}ffn_post_norm_1.weight", residual, n_pos, mut ffn2)
+        let i5: u64 = 0
+        while i5 < nn {
+            residual.set(i5, residual.get(i5) + 0.5f32 * ffn2.get(i5))
+            i5 += 1u64
+        }
+        let ln2n: buf<f32> = std.buf.filled(n_pos * 1024u64, 0.0f32)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}ln2.weight"), true, residual, n_pos, 1u64, 1024u64, mut ln2n)
+        mut_x = ln2n
+        il += 1u64
+    }
+    // Output projection 1024 -> 1536 + bias, RMSNorm without weight, input projection 1536 -> 512.
+    let y: buf<f32> = std.buf.filled(n_pos * 1536u64, 0.0f32)
+    linear_cached_par(cache, "a.pre_encode.out.weight", mut_x, n_pos, 1024u64, 1536u64, mut y)
+    let bias = audio_tensor_f32(mp.g, "a.pre_encode.out.bias", 1536u64)
+    let t3: u64 = 0
+    while t3 < n_pos {
+        let j2: u64 = 0
+        while j2 < 1536u64 {
+            y.set(t3 * 1536u64 + j2, y.get(t3 * 1536u64 + j2) + bias.get(j2))
+            j2 += 1u64
+        }
+        t3 += 1u64
+    }
+    let yn: buf<f32> = std.buf.filled(n_pos * 1536u64, 0.0f32)
+    rms_norm_blocks(mp.g, 0u64, false, y, n_pos, 1u64, 1536u64, mut yn)
+    let rows: buf<f32> = std.buf.filled(n_pos * 512u64, 0.0f32)
+    linear_cached_par(cache, "mm.a.input_projection.weight", yn, n_pos, 1536u64, 512u64, mut rows)
+    let outv: Vec<f32> = Vec.with_capacity(n_pos * 512u64)
+    let r: u64 = 0
+    while r < n_pos * 512u64 {
+        outv.push(rows.get(r))
+        r += 1u64
+    }
+    .Ok(AudioEmbed { rows: outv, n_tokens: n_pos })
+}
+
+/// Embeds one WAV audio file with EmbeddingGemma 2: the audio tower's 512-d soft tokens are
+/// spliced into <bos> <|audio> [soft tokens] <audio|> <eos> and run through the text model.
+pub fn embed_audio(g: Gguf, cache: WeightCache, mp: Mmproj, mp_cache: WeightCache, wav_bytes: [u8]) -> Result<Vec<f32>, str> needs { std.tasks.Tasks } {
+    let samples = match decode_audio(wav_bytes) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    if samples.len() == 0u64 { return .Err("empty audio") }
+    let ae = match audio_embed(mp, mp_cache, samples.view_of()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let beg = match g.token_to_id.lookup_str("<|audio>") { .Some(id) => id, .None => 256000u32 }
+    let end = match g.token_to_id.lookup_str("<audio|>") { .Some(id) => id, .None => 258883u32 }
+    .Ok(embed_soft_rows(g, cache, ae.rows.view_of(), ae.n_tokens, beg, end))
+}

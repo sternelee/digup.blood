@@ -1,0 +1,689 @@
+/// Code search support, ported from DigUpKit/CodeExtractor.swift: stretches of whole lines
+/// (natural breaks at block starts / blank lines), repo-relative titles, summary lines, and
+/// CodeLookup (identifier detection, definition-line strength, first matching line).
+namespace digup
+
+pub struct CodePiece { pub text: str, pub first: u64, pub last: u64 }
+pub struct CodeFile { pub pieces: Vec<CodePiece>, pub title: str, pub lines: u64 }
+
+priv const DEFINERS: [str; 33] = ["def", "func", "fn", "fun", "function", "class", "struct", "enum", "protocol", "interface", "trait", "type", "typealias", "actor", "extension", "impl", "module", "namespace", "object", "record", "macro", "const", "let", "var", "val", "union", "mod", "sub", "@interface", "@implementation", "@protocol", "#define", "function*"]
+priv const USERS: [str; 28] = ["return", "await", "yield", "throw", "new", "else", "case", "print", "echo", "assert", "not", "and", "or", "in", "is", "do", "go", "defer", "try", "catch", "if", "while", "for", "typeof", "delete", "raise", "import", "from"]
+priv const CLOSERS: [str; 8] = ["end", "fi", "done", "esac", "@end", "#endif", "end;", "end)"]
+
+pub fn char_count(s: str) -> u64 {
+    let c: u64 = 0
+    for _ch: u32 in s.chars() { c += 1 }
+    c
+}
+
+pub fn take_chars(s: str, n: u64) -> str {
+    let out: str = ""
+    let k: u64 = 0
+    for c: u32 in s.chars() {
+        if k >= n { break }
+        std.text.push_scalar(mut out, c)
+        k += 1
+    }
+    out
+}
+
+/// Splits text into lines (LF or CRLF); a final newline adds no empty line.
+pub fn split_code_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == 10u8 {
+            let mut_end = i
+            if mut_end > start && text.byte(mut_end - 1u64) == 13u8 { mut_end -= 1 }
+            lines.push(text[start..mut_end].clone())
+            start = i + 1u64
+        }
+        i += 1
+    }
+    if start < n {
+        let mut_end = n
+        if mut_end > start && text.byte(mut_end - 1u64) == 13u8 { mut_end -= 1 }
+        lines.push(text[start..mut_end].clone())
+    }
+    lines
+}
+
+pub fn code_line_count(text: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < text.len {
+        if text.byte(i) == 10u8 { count += 1 }
+        i += 1
+    }
+    if text.len == 0 || text.byte(text.len - 1u64) == 10u8 { count } else { count + 1 }
+}
+
+priv fn line_blank(line: str) -> bool { line.trim().len == 0 }
+
+priv fn starts_block(line: str) -> bool {
+    if line.len == 0 { return false }
+    let first = line.byte(0)
+    if first == 32u8 || first == 9u8 || first == 13u8 { return false }
+    if first == 125u8 || first == 41u8 || first == 93u8 { return false }
+    let trimmed = line.trim()
+    !list_has(CLOSERS, trimmed)
+}
+
+priv fn last_break_line(lines: [str], offsets: [u64], start: u64, end: u64, floor: u64, first_pass: bool) -> i64 {
+    let line = end
+    while line > start + 1u64 && offsets[line] >= floor {
+        let is_b = if first_pass {
+            starts_block(lines[line]) && line_blank(lines[line - 1u64])
+        } else {
+            line_blank(lines[line - 1u64]) || starts_block(lines[line])
+        }
+        if is_b { return line.to_i64() }
+        line -= 1
+    }
+    -1i64
+}
+
+/// Stretches of whole lines, each at most `size` bytes (a longer line is its own stretch),
+/// breaking at natural code boundaries when possible. Port of CodeExtractor.lines.
+pub fn code_lines(text: str, size: u64) -> Vec<CodePiece> {
+    let lines = split_code_lines(text)
+    let count = lines.len()
+    let offsets: Vec<u64> = []
+    offsets.push(0u64)
+    let oi: u64 = 0
+    while oi < count {
+        offsets.push(offsets[oi] + lines[oi].len + 1u64)
+        oi += 1
+    }
+    let pieces: Vec<CodePiece> = []
+    let mut_start: u64 = 0
+    while mut_start < count {
+        while mut_start < count && line_blank(lines[mut_start]) { mut_start += 1 }
+        if mut_start >= count { break }
+        let mut_end = mut_start + 1u64
+        while mut_end < count && offsets[mut_end + 1u64] - offsets[mut_start] <= size { mut_end += 1u64 }
+        let mut_natural = mut_end >= count
+        if !mut_natural {
+            let floor = offsets[mut_start] + size * 2u64 / 5u64
+            let cut1 = last_break_line(lines.view_of(), offsets.view_of(), mut_start, mut_end, floor, true)
+            if cut1 >= 0i64 {
+                mut_end = cut1.to_u64()
+                mut_natural = true
+            } else {
+                let cut2 = last_break_line(lines.view_of(), offsets.view_of(), mut_start, mut_end, floor, false)
+                if cut2 >= 0i64 {
+                    mut_end = cut2.to_u64()
+                    mut_natural = true
+                }
+            }
+        }
+        let mut_last = mut_end
+        while mut_last > mut_start + 1u64 && line_blank(lines[mut_last - 1u64]) { mut_last -= 1 }
+        let body: str = ""
+        let li = mut_start
+        while li < mut_last {
+            if li > mut_start { body.push("\n") }
+            body.push(lines[li])
+            li += 1
+        }
+        let capped = if char_count(body) > 4000u64 { take_chars(body, 4000u64) } else { body }
+        pieces.push(CodePiece { text: capped, first: mut_start + 1u64, last: mut_last })
+        if mut_natural {
+            mut_start = mut_end
+        } else if mut_end >= mut_start + 3u64 {
+            mut_start = mut_end - 2u64
+        } else {
+            mut_start = mut_start + 1u64
+        }
+    }
+    pieces
+}
+
+pub fn defines_something(word: str) -> bool {
+    if word == "let" || word == "var" || word == "const" || word == "val" { return false }
+    list_has(DEFINERS, word)
+}
+
+pub fn whitespace_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: str = ""
+    for c: u32 in s.chars() {
+        if is_whitespace(c) {
+            if word.len > 0 {
+                out.push(word.clone())
+                word = ""
+            }
+        } else {
+            std.text.push_scalar(mut word, c)
+        }
+    }
+    if word.len > 0 { out.push(word.clone()) }
+    out
+}
+
+priv fn is_comment_or_import_start(line: str) -> bool {
+    line.starts_with("//") || line.starts_with("#") || line.starts_with("/*") || line.starts_with("*")
+        || line.starts_with("--") || line.starts_with("\"\"\"") || line.starts_with("import ")
+        || line.starts_with("from ") || line.starts_with("using ") || line.starts_with("package ")
+        || line.starts_with("}") || line.starts_with(")") || line.starts_with("@")
+}
+
+/// A stretch in one line for result lists: its first defining line, else its first line of code.
+pub fn code_summary(text: str) -> str {
+    let raw = split_code_lines(text)
+    let cleaned: Vec<str> = []
+    for l in raw.view_of() {
+        let t = l.trim()
+        if t.len > 0 { cleaned.push(t.clone()) }
+    }
+    let mut_def: str = ""
+    let mut_code: str = ""
+    for l in cleaned.view_of() {
+        if mut_def.len == 0 {
+            let toks = whitespace_tokens(l)
+            let k: u64 = 0
+            for tok in toks.view_of() {
+                if k >= 4u64 { break }
+                if defines_something(tok) {
+                    mut_def = l.clone()
+                    break
+                }
+                k += 1
+            }
+        }
+        if mut_code.len == 0 && !is_comment_or_import_start(l) {
+            mut_code = l.clone()
+        }
+        if mut_def.len > 0 && mut_code.len > 0 { break }
+    }
+    let chosen = if mut_def.len > 0 { mut_def }
+        else if mut_code.len > 0 { mut_code }
+        else if cleaned.len() > 0 { cleaned[0].clone() }
+        else { "" }
+    if char_count(chosen) > 160u64 { "${take_chars(chosen, 160u64)}…" } else { chosen }
+}
+
+priv fn ascii_lower_u32(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn is_alpha_byte(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+pub fn is_digit_byte(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// The identifier words of a query, when the query is a code name (snake_case, camelCase,
+/// dotted, or with digits). None for words anyone would say ("retry").
+pub fn code_identifier(query: str) -> Option<Vec<str>> {
+    let name = query.trim()
+    if name.len == 0 { return .None }
+    if name.ends_with("()") { name = name[0..(name.len - 2u64)].clone() }
+    if name.len == 0 { return .None }
+    let n = name.len
+    let i: u64 = 0
+    let expect_start = true
+    let mut_valid = true
+    let mut_sep_or_digit = false
+    while i < n {
+        let b = name.byte(i)
+        if expect_start {
+            if !(is_alpha_byte(b) || b == 95u8 || b == 36u8) {
+                mut_valid = false
+                break
+            }
+            expect_start = false
+            i += 1u64
+        } else if is_alpha_byte(b) || is_digit_byte(b) || b == 95u8 || b == 36u8 {
+            if is_digit_byte(b) || b == 95u8 || b == 36u8 { mut_sep_or_digit = true }
+            i += 1u64
+        } else if b == 46u8 || b == 35u8 {
+            mut_sep_or_digit = true
+            i += 1u64
+            expect_start = true
+        } else if b == 58u8 && i + 1u64 < n && name.byte(i + 1u64) == 58u8 {
+            mut_sep_or_digit = true
+            i += 2u64
+            expect_start = true
+        } else if b == 45u8 && i + 1u64 < n && name.byte(i + 1u64) == 62u8 {
+            mut_sep_or_digit = true
+            i += 2u64
+            expect_start = true
+        } else {
+            mut_valid = false
+            break
+        }
+    }
+    if !mut_valid || expect_start { return .None }
+    let mut_camel_upper = false
+    let mut_has_lower = false
+    let mut_idx: u64 = 0
+    for c: u32 in name.chars() {
+        if mut_idx > 0u64 && c >= 65u32 && c <= 90u32 { mut_camel_upper = true }
+        if c >= 97u32 && c <= 122u32 { mut_has_lower = true }
+        mut_idx += 1u64
+    }
+    let camel = mut_camel_upper && mut_has_lower
+    if !(camel || mut_sep_or_digit) { return .None }
+    let words: Vec<str> = []
+    let w: str = ""
+    for c: u32 in name.chars() {
+        if is_letter(c) || is_number(c) {
+            std.text.push_scalar(mut w, ascii_lower_u32(c))
+        } else if w.len > 0 {
+            words.push(w.clone())
+            w = ""
+        }
+    }
+    if w.len > 0 { words.push(w.clone()) }
+    .Some(words)
+}
+
+/// The keyword search pattern for an identifier's words: one side-by-side phrase.
+pub fn code_phrase(words: [str]) -> str {
+    let out: str = "\""
+    for w in words {
+        if out.len > 1u64 { out.push(" ") }
+        out.push(w)
+    }
+    out.push("\"")
+    out
+}
+
+priv fn name_char(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b) || b == 95u8 || b == 36u8
+}
+
+pub fn contains_any_char(s: str, set: str) -> bool {
+    for c: u32 in s.chars() {
+        if c < 128u32 {
+            let b = c.to_u8()
+            let i: u64 = 0
+            while i < set.len {
+                if set.byte(i) == b { return true }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+priv fn definition_strength(before: str, after: str, line: str) -> u64 {
+    let toks = whitespace_tokens(before)
+    let previous = if toks.len() > 0 { toks[toks.len() - 1u64].clone() } else { "" }
+    if list_has(DEFINERS, previous) { return 2u64 }
+    if before.starts_with("func (") && before.ends_with(")") { return 2u64 }
+    if before.starts_with("- (") || before.starts_with("+ (") {
+        return if after.starts_with(":") || after.len == 0 || after.starts_with("{") || after.starts_with(";") { 2u64 } else { 0u64 }
+    }
+    if !after.starts_with("(") || before.len == 0 || list_has(USERS, previous) { return 0u64 }
+    if contains_any_char(before, "=(,.!?") || before.contains("->") { return 0u64 }
+    let lastb = before.byte(before.len - 1u64)
+    let last_ok = is_alpha_byte(lastb) || is_digit_byte(lastb) || lastb == 42u8 || lastb == 38u8 || lastb == 62u8 || lastb == 95u8 || lastb == 93u8
+    if !last_ok { return 0u64 }
+    if line.trim().ends_with(";") { 1u64 } else { 2u64 }
+}
+
+priv fn find_ci(hay: str, needle: str, from: u64) -> i64 {
+    if needle.len == 0 || from + needle.len > hay.len { return -1i64 }
+    let i = from
+    while i + needle.len <= hay.len {
+        let ok = true
+        let j: u64 = 0
+        while j < needle.len {
+            let a = hay.byte(i + j)
+            let b = needle.byte(j)
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl { ok = false; break }
+            j += 1
+        }
+        if ok { return i.to_i64() }
+        i += 1
+    }
+    -1i64
+}
+
+/// Where `name` is defined in `text` (whose first line is `first`): (line, strength). Strength 2
+/// for a defining word or C-style definition, 1 for a declaration ending in ';', None if only used.
+pub fn code_definition(name: str, text: str, first: u64) -> Option<(u64, u64)> {
+    let lines = split_code_lines(text)
+    let mut_best: i64 = -1i64
+    let mut_strength: u64 = 0
+    let mut_off: u64 = 0
+    for line in lines.view_of() {
+        let mut_from: u64 = 0
+        while mut_from <= line.len {
+            let at = find_ci(line, name, mut_from)
+            if at < 0i64 { break }
+            let atu = at.to_u64()
+            mut_from = atu + name.len
+            let before_ok = atu == 0 || !name_char(line.byte(atu - 1u64))
+            let after_ok = atu + name.len >= line.len || !name_char(line.byte(atu + name.len))
+            if before_ok && after_ok {
+                let before = line[0..atu].clone().trim()
+                let after = line[(atu + name.len)..line.len].clone().trim()
+                let st = definition_strength(before, after, line.clone())
+                if st > mut_strength {
+                    mut_strength = st
+                    mut_best = (first + mut_off).to_i64()
+                }
+                if st == 2u64 { return .Some((first + mut_off, 2u64)) }
+            }
+        }
+        mut_off += 1u64
+    }
+    if mut_best >= 0i64 && mut_strength > 0u64 { return .Some((mut_best.to_u64(), mut_strength)) }
+    .None
+}
+
+priv fn line_has_word(w: str, line: str) -> bool {
+    let lower = ascii_lower_str(line)
+    let n = lower.len
+    if w.len == 0 || w.len > n { return false }
+    let i: u64 = 0
+    while i + w.len <= n {
+        let mut_ok = true
+        let j: u64 = 0
+        while j < w.len {
+            if lower.byte(i + j) != w.byte(j) { mut_ok = false; break }
+            j += 1
+        }
+        if mut_ok {
+            let boundary = i == 0 || !is_letter_byte_or_digit(lower.byte(i - 1u64))
+            let camel = i < line.len && line.byte(i) >= 65u8 && line.byte(i) <= 90u8
+            if boundary || camel { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_letter_byte_or_digit(b: u8) -> bool { is_alpha_byte(b) || is_digit_byte(b) }
+
+/// The line (from `first`) to open at for `words`: the first defining line with one of them,
+/// else the first line of code with one, else the first line with one. None when absent.
+pub fn code_first_line(words: [str], text: str, first: u64) -> Option<u64> {
+    let filtered: Vec<str> = []
+    for w in words {
+        if char_count(w) >= 2u64 { filtered.push(ascii_lower_str(w)) }
+    }
+    if filtered.len() == 0 { return .None }
+    let lines = split_code_lines(text)
+    let mut_code: i64 = -1i64
+    let mut_any: i64 = -1i64
+    let mut_off: u64 = 0
+    for line in lines.view_of() {
+        let hit = true
+        let found = false
+        for w in filtered.view_of() {
+            if line_has_word(w, line) { found = true; break }
+        }
+        if found {
+            let trimmed = line.trim()
+            let toks = whitespace_tokens(trimmed)
+            let k: u64 = 0
+            for tok in toks.view_of() {
+                if k >= 4u64 { break }
+                if defines_something(tok) { return .Some(first + mut_off) }
+                k += 1
+            }
+            if mut_code < 0i64 && !line_has_comment_start(trimmed) { mut_code = (first + mut_off).to_i64() }
+            if mut_any < 0i64 { mut_any = (first + mut_off).to_i64() }
+        }
+        mut_off += 1u64
+    }
+    if mut_code >= 0i64 { return .Some(mut_code.to_u64()) }
+    if mut_any >= 0i64 { return .Some(mut_any.to_u64()) }
+    .None
+}
+
+priv fn line_has_comment_start(trimmed: str) -> bool {
+    trimmed.starts_with("//") || trimmed.starts_with("#") || trimmed.starts_with("/*") || trimmed.starts_with("*")
+        || trimmed.starts_with("--") || trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''")
+        || trimmed.starts_with("<!--") || trimmed.starts_with(";")
+}
+
+/// The repo/project a code file is in, and its title: path from the project's folder, project
+/// name first. Outside any project: its folder's name and its own.
+pub fn code_place(path: str, home: str) -> (str, str) needs { std.sys.Fs } {
+    let mut_folder = parent_dir(path)
+    let mut_repo: str = ""
+    while mut_folder.len > 1u64 && mut_folder != home {
+        if file_exists_any("${mut_folder}/.git") || is_project_root(mut_folder) {
+            mut_repo = mut_folder.clone()
+            break
+        }
+        let parent = parent_dir(mut_folder)
+        if parent.len >= mut_folder.len { break }
+        mut_folder = parent
+    }
+    if mut_repo.len > 0 {
+        let parent = parent_dir(mut_repo)
+        let title = if path.starts_with("${parent}/") { path[(parent.len + 1u64)..path.len].clone() } else { base_name(path) }
+        return (mut_repo, title)
+    }
+    let folder = base_name(parent_dir(path))
+    let name = base_name(path)
+    let title = if folder.len > 0 { "${folder}/${name}" } else { name }
+    ("", title)
+}
+
+priv fn file_exists_any(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+/// Reads a code file into stretches of whole lines. Port of CodeExtractor.read (no notebooks).
+priv fn nb_hex4(s: str, at: u64) -> u32 {
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b = s.byte(at + i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+            else if b >= 97u8 && b <= 102u8 { (b - 97u8 + 10u8).to_u32() }
+            else if b >= 65u8 && b <= 70u8 { (b - 65u8 + 10u8).to_u32() }
+            else { 0u32 }
+        v = (v << 4u32) | d
+        i += 1u64
+    }
+    v
+}
+
+priv fn nb_find_byte(s: str, b: u8, from: u64) -> u64 {
+    let i = from
+    while i < s.len {
+        if s.byte(i) == b { return i }
+        i += 1u64
+    }
+    s.len
+}
+
+priv fn nb_skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len {
+        let b = s.byte(i)
+        if b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+/// Parses a JSON string starting at the opening quote; sets end to the index after the close.
+priv fn nb_json_string(s: str, at: u64, mut end: u64) -> str {
+    let out: str = ""
+    let n = s.len
+    let i = at + 1u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 { i += 1u64; break }
+        if b == 92u8 && i + 1u64 < n {
+            let e = s.byte(i + 1u64)
+            if e == 110u8 { std.text.push_scalar(mut out, 10u32); i += 2u64 }
+            else if e == 116u8 { std.text.push_scalar(mut out, 9u32); i += 2u64 }
+            else if e == 114u8 { std.text.push_scalar(mut out, 13u32); i += 2u64 }
+            else if e == 34u8 { std.text.push_scalar(mut out, 34u32); i += 2u64 }
+            else if e == 92u8 { std.text.push_scalar(mut out, 92u32); i += 2u64 }
+            else if e == 47u8 { std.text.push_scalar(mut out, 47u32); i += 2u64 }
+            else if e == 117u8 && i + 5u64 < n {
+                std.text.push_scalar(mut out, nb_hex4(s, i + 2u64))
+                i += 6u64
+            } else { std.text.push_scalar(mut out, e.to_u32()); i += 2u64 }
+        } else {
+            let d = std.text.decode_char(s, i)
+            std.text.push_scalar(mut out, d.c)
+            i += d.len
+        }
+    }
+    end = i
+    out
+}
+
+/// Extracts the code and markdown sources of a Jupyter notebook (.ipynb JSON) as plain text.
+pub fn notebook_text(json: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0u64
+    let n = json.len
+    while pos < n {
+        let ct_i = find_bytes(json, "\"cell_type\"", pos)
+        if ct_i < 0i64 { break }
+        let ct_at = ct_i.to_u64()
+        let q = nb_find_byte(json, 58u8, ct_at + 11u64)
+        if q >= n { break }
+        q = nb_skip_ws(json, q + 1u64)
+        if q >= n || json.byte(q) != 34u8 { pos = q + 1u64; continue }
+        let ct_end = q
+        let ctype = nb_json_string(json, q, mut ct_end)
+        let src_i = find_bytes(json, "\"source\"", ct_end)
+        if src_i < 0i64 { break }
+        let src_at = src_i.to_u64()
+        let next_ct = find_bytes(json, "\"cell_type\"", ct_end)
+        if next_ct >= 0i64 && next_ct.to_u64() < src_at { pos = ct_end; continue }
+        let c = nb_find_byte(json, 58u8, src_at + 8u64)
+        if c >= n { break }
+        c = nb_skip_ws(json, c + 1u64)
+        if c >= n { break }
+        let cell_text: str = ""
+        if json.byte(c) == 91u8 {
+            let p = c + 1u64
+            while p < n {
+                p = nb_skip_ws(json, p)
+                if p >= n { break }
+                let b = json.byte(p)
+                if b == 93u8 { p += 1u64; break }
+                if b == 34u8 {
+                    let se = p
+                    let part = nb_json_string(json, p, mut se)
+                    cell_text.push(part)
+                    p = se
+                } else { p += 1u64 }
+            }
+            c = p
+        } else if json.byte(c) == 34u8 {
+            let se2 = c
+            cell_text = nb_json_string(json, c, mut se2)
+            c = se2
+        } else {
+            pos = c + 1u64
+            continue
+        }
+        if ctype == "code" || ctype == "markdown" {
+            if cell_text.trim().len > 0 {
+                if out.len > 0 { out.push("\n") }
+                out.push(cell_text)
+            }
+        }
+        pos = c
+    }
+    out
+}
+
+pub fn read_code(path: str, options: IndexOptions, home: str) -> Result<CodeFile, str> needs { std.sys.Fs } {
+    let ext = extension_of(path)
+    if ext == "ipynb" {
+        let raw: str = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return .Err("unreadable"), std.Malformed { .. } => return .Err("not readable as UTF-8") }
+        if raw.len > options.max_notebook_bytes { return .Err("notebook too large") }
+        if raw.contains("PRIVATE KEY-----") { return .Err("holds a private key") }
+        let text = notebook_text(raw)
+        let placed = code_place(path, home)
+        let pieces = code_lines(text, options.code_stretch)
+        return .Ok(CodeFile { pieces, title: placed.1, lines: code_line_count(text) })
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return .Err("unreadable"), std.Malformed { .. } => return .Err("not readable as UTF-8") }
+    if text.contains("PRIVATE KEY-----") { return .Err("holds a private key") }
+    if list_has(SOURCE_EXTENSIONS, ext) {
+        let top = if text.len > 1000u64 { text[0..1000u64].clone() } else { text.clone() }
+        for mark in ["DO NOT EDIT", "@generated", "Code generated by", "Autogenerated by", "Generated by the protocol"] {
+            if top.contains(mark) { return .Err("made by a program") }
+        }
+        let lc = code_line_count(text)
+        let lines_n = if lc < 1u64 { 1u64 } else { lc }
+        let chars = char_count(text)
+        if chars / lines_n > 300u64 {
+            for line in split_code_lines(text).view_of() {
+                if char_count(line) > 3000u64 { return .Err("minified") }
+            }
+        }
+    }
+    let placed = code_place(path, home)
+    let pieces = code_lines(text, options.code_stretch)
+    .Ok(CodeFile { pieces, title: placed.1, lines: code_line_count(text) })
+}
+
+
+test "notebook_text extracts code and markdown cells" {
+    let nb = "{\"cells\":[{\"cell_type\":\"markdown\",\"source\":[\"# Retry notes\\n\"]},{\"cell_type\":\"code\",\"source\":[\"def retry():\\n\",\"    return 1\\n\"],\"outputs\":[]}],\"nbformat\":4}"
+    let text = notebook_text(nb)
+    assert text.contains("# Retry notes")
+    assert text.contains("def retry():")
+    assert text.contains("return 1")
+}
+
+test "code_lines splits whole lines at block boundaries" {
+    let src = "def a():\n    return 1\n\ndef b():\n    return 2\n\ndef c():\n    return 3\n"
+    let ps = code_lines(src, 30u64)
+    assert ps.len() >= 2
+    assert ps[0].first == 1u64 && ps[0].text.contains("def a():")
+    let total_last = ps[ps.len() - 1u64].last
+    assert total_last == 8u64
+    let joined: str = ""
+    for p in ps.view_of() { joined.push(p.text.clone()); joined.push("\n") }
+    assert joined.contains("def c():")
+}
+
+test "code_summary picks the defining line then the first code line" {
+    assert code_summary("# comment\ndef retry():\n    pass") == "def retry():"
+    assert code_summary("// note\n// more\nvar x = 1") == "var x = 1"
+}
+
+test "code_identifier recognises names but not plain words" {
+    assert code_identifier("retry_with_backoff") == .Some(["retry", "with", "backoff"])
+    let camel = code_identifier("refreshAccessToken()")
+    assert camel is .Some(ws) && ws.len() == 1 && ws[0] == "refreshaccesstoken"
+    assert code_identifier("retry") is .None
+    assert code_identifier("K7Q2LM") is .Some(ws2) && ws2.len() == 1 && ws2[0] == "k7q2lm"
+}
+
+test "code_definition finds defining lines, not uses" {
+    let text = "def retry_with_backoff(n):\n    return retry_with_backoff(n - 1)\n"
+    assert code_definition("retry_with_backoff", text, 1u64) == .Some((1u64, 2u64))
+    let c = "static int compute_total(int x) {\n    return x;\n}"
+    assert code_definition("compute_total", c, 1u64) == .Some((1u64, 2u64))
+    let decl = "int compute_total(int x);"
+    assert code_definition("compute_total", decl, 10u64) == .Some((10u64, 1u64))
+}
+
+test "code_first_line finds defining lines or first code line" {
+    let text = "// mentions retry here\ndef retry():\n    pass"
+    assert code_first_line(["retry"], text, 1u64) == .Some(2u64)
+    let t2 = "// only a comment about retry\nx = 1"
+    assert code_first_line(["retry"], t2, 5u64) == .Some(5u64)
+    assert code_first_line(["missing"], text, 1u64) is .None
+}

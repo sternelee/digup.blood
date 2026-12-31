@@ -4,7 +4,7 @@
 /// normalization. A port of llama.cpp's src/models/gemma-embedding2.cpp.
 namespace digup
 
-priv fn gelu_tanh(x: f32) -> f32 {
+pub fn gelu_tanh(x: f32) -> f32 {
     0.5f32 * x * (1.0f32 + std.f32.tanh(0.7978845608028654f32 * (x + 0.044715f32 * x * x * x)))
 }
 
@@ -311,16 +311,11 @@ pub fn linear_cached_par(cache: WeightCache, name: str, x: buf<f32>, n_tokens: u
     linear_f32_par(flat, cache.starts[iu], xs, n_tokens, n_in, n_out, mut ys)
 }
 
-/// Embeds token ids (already including BOS/EOS) into one L2-normalized 768-d vector.
-pub fn embed_tokens(g: Gguf, cache: WeightCache, tokens: [u32]) -> Vec<f32> needs { std.tasks.Tasks } {
+/// Builds the scaled token embeddings row-major [T][H] for token ids.
+pub fn token_rows(g: Gguf, tokens: [u32]) -> buf<f32> {
     let T = tokens.len()
     let H = g.n_embd.to_u64()
-    let NL = g.n_layer.to_u64()
-    let FF = g.n_ff.to_u64()
-    let OUTF = g.n_embd_out.to_u64()
-    let n_head = g.n_head.to_u64()
     let sqrt_h = std.f32.sqrt(H.to_f32())
-    // 1. Token embeddings scaled by sqrt(n_embd).
     let x: buf<f32> = std.buf.filled(T * H, 0.0f32)
     let emb_off = tensor_offset(g, "token_embd.weight")
     let row_bytes_emb = (H / 32) * 34
@@ -336,6 +331,18 @@ pub fn embed_tokens(g: Gguf, cache: WeightCache, tokens: [u32]) -> Vec<f32> need
         }
         t += 1
     }
+    x
+}
+
+/// Runs the text transformer on an input embedding matrix x ([T][H], token rows already scaled
+/// by sqrt(H); external multimodal rows unscaled), returning the L2-normalized 768-d vector.
+pub fn forward_rows(g: Gguf, cache: WeightCache, mut x: buf<f32>, T: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let H = g.n_embd.to_u64()
+    let NL = g.n_layer.to_u64()
+    let FF = g.n_ff.to_u64()
+    let OUTF = g.n_embd_out.to_u64()
+    let n_head = g.n_head.to_u64()
+    let sqrt_h = std.f32.sqrt(H.to_f32())
     // 2. Per-layer inputs: project, scale 1/sqrt(H), reshape [T][NL][H], RMSNorm(H).
     let pA: buf<f32> = std.buf.filled(T * NL * H, 0.0f32)
     linear_cached_par(cache, "per_layer_model_proj.weight", x, T, H, NL * H, mut pA)
@@ -449,6 +456,13 @@ pub fn embed_tokens(g: Gguf, cache: WeightCache, tokens: [u32]) -> Vec<f32> need
     let out: buf<f32> = std.buf.filled(T * OUTF, 0.0f32)
     linear_cached_par(cache, "output.weight", fnorm, T, H, OUTF, mut out)
     mean_pool_l2(out, T, OUTF)
+}
+
+/// Embeds token ids (already including BOS/EOS) into one L2-normalized 768-d vector.
+pub fn embed_tokens(g: Gguf, cache: WeightCache, tokens: [u32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let T = tokens.len()
+    let x = token_rows(g, tokens)
+    forward_rows(g, cache, mut x, T)
 }
 
 /// Embeds plain text: tokenize (BOS/EOS included), run the text model, pool and normalize.

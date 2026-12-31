@@ -7,11 +7,36 @@ built for a smaller binary and faster local multimodal search. macOS Apple Silic
 
 Core engine CLI with text embeddings and hybrid search:
 
-- `digup index <folder>... [--db PATH] [--code] [--include-datasets] [--model PATH] [--no-embed]` —
+- `digup index <folder>... [--db PATH] [--code] [--include-datasets] [--model PATH] [--mmproj PATH] [--no-embed]` —
   crawl (DigUp's rules, project markers, datasets), extract text (txt/md/typ, html, rtf,
-  docx/odt, xlsx/ods, pptx/odp), chunk, write SQLite. Chunks with prose get an
+  docx/odt, xlsx/ods, pptx/odp, pdf), chunk, write SQLite. Chunks with prose get an
   EmbeddingGemma 2 vector stored as f16 in `segments.vec` (`document` prompt with the file
-  stem as title).
+  stem as title). PDFs use the pure-Blood `pdf` package for raw text extraction
+  (FlateDecode, single-byte fonts; encrypted docs and Type0/ToUnicode fonts are skipped) and
+  store `.page` segments; pages with fewer than `min_page_text` characters per page (scans,
+  slides, image-only PDFs, or docs the text parser rejects) are rendered at 1400 px with
+  CoreGraphics, embedded as `.page_image` vectors (budget 280, `loc` = page number) and OCR'd
+  with Vision into `.ocr` text segments (loc = page number). PNG and baseline JPEG screenshots/photos use the built-in codecs;
+  progressive JPEG, indexed/interlaced/16-bit PNG, GIF, WebP, BMP, TIFF, QOI, PPM and TGA fall
+  back to the pure-Blood `image` package; SVG is rendered with the pure-Blood `svg` package
+  (fitted inside the size cap, composited on white), ICO and JXL (JPEG XL) go through ImageIO.
+  Images are embedded with the gemma4v vision tower +
+  `--mmproj` (auto-found next to the text model as `mmproj-embeddinggemma-2-Q8_0.gguf`):
+  long side capped at 1536 px (screenshots, budget 280) or 1024 px (photos, budget 140), short
+  side >= 256 px, stored as an `.image` segment with modality `image` plus a keyword-searchable
+  `.name` segment. HEIC/HEIF/AVIF/JP2/JXL and camera RAW (CR2/NEF/ARW/DNG/RAF/ORF/RW2) plus
+  EXIF orientation go through macOS ImageIO (thumbnail with transform, capped at the same long
+  side).
+  Screenshots get OCR through Vision as an `.ocr` text segment for keyword search (no vector,
+  matching DigUp). WAV (PCM/float) and FLAC audio files are decoded in pure Blood; MP3/M4A/M4B/
+  AAC/AIFF/AIF/CAF go through macOS AudioToolbox, with an ffmpeg fallback (also used for
+  OGG/OGA/Opus/WMA/AMR/MKA and whenever AudioToolbox is unavailable) into 16 kHz mono f32.
+  Audio is cut into 30 s windows every 25 s (RMS > 0.003, tail >= 2 s), embedded with the
+  gemma4a audio tower and stored as `.audio` segments (modality `audio`, `loc`/`loc_end` in
+  seconds). Videos (MP4/MOV/MKV/WebM/AVI and the other video extensions) sample frames every
+  `frame_interval` seconds (3 s) through ffmpeg (PNG stream, 8x8 average-hash dedup within 4
+  bits), embed each kept frame with the vision tower (budget 70) as `.frame` segments
+  (`loc`/`loc_end` seconds), and embed the soundtrack's audio windows as `.audio` segments.
 - `digup search <query...> [--db PATH] [-n N] [--model PATH] [--no-embed]` — hybrid search:
   semantic z-score (zGate 2.0) + keyword coverage, lookup/kind boosts, per DigUp's `Searcher`
   (wordWeight 2.0, code 1.0). Falls back to FTS5 keywords only (`--no-embed` or no model).
@@ -19,6 +44,21 @@ Core engine CLI with text embeddings and hybrid search:
   `~/Library/Application Support/DigUp/Models/embeddinggemma-2-Q8_0.gguf`.
 - Store schema follows DigUp's `IndexStore` v5 tables (`meta`, `files`, `segments`, `fts`).
   `bsqlite` is Pure Blood SQLite (FTS5 without `UNINDEXED` columns).
+- **Code search** (`--code`): reads source files, repo docs and settings as stretches of whole
+  lines (natural breaks at block starts / blank lines, repo-relative title, generated/minified/
+  key files skipped), stores line spans and summaries in `code.sqlite` beside the main DB.
+  `digup search "code: ..."` routes to it with the `code retrieval` prompt, identifier
+  phrase matching (snake_case / camelCase / dotted), `codeWordWeight` 1.0, and definition-line
+  focus (definers, C-style definitions, declarations) shown as `lines A-B line N`.
+  Notebooks (`.ipynb`) are read via a light JSON scan of code/markdown cell sources.
+- **Native GUI** (`digupui`): DigUp-style search panel on `pkg/ui` with its own window loop
+  (`Window`/`Scene`/`poll_window`/`route_event_with`/`step_host_with`/`present`). The
+  EmbeddingGemma 2 text model and its dequantized f32 cache are loaded once by a background
+  worker and stay resident in the window state (no per-search reload; ~70 ms/query in release
+  after load). A second background worker renders thumbnails — image/screenshot decode and
+  downscale, PDF page via `pdf_render_page`, video frame via `ffmpeg_video_frame` — uploaded
+  with `Window.upload_image` for 96 px result rows and a 768 px detail preview (cached by
+  kind/path/loc). Vendored `src/preview.blood` keeps the rendering pipeline UI-free.
 
 ### EmbeddingGemma 2 text model (ported, verified)
 
@@ -41,13 +81,112 @@ on `std.tasks.PoolTasks` threads.
 | document | 38 | 0.99999946 |
 | document-long | 2039 | 0.99999964 |
 
+### EmbeddingGemma 2 vision encoder (gemma4v, ported, verified)
+
+`src/embed_mmproj.blood` and `src/embed_image.blood` port the `gemma4v` vision tower from
+`mmproj-embeddinggemma-2-Q8_0.gguf`: PNG decode (8-bit RGB/RGBA, non-interlaced), Pillow-compatible
+bicubic resize with the image-sizing soft-token budget (sides rounded to multiples of 48 px,
+`target_size` matching DigUp `ImageSizing.swift`), patchify with `2*p - 1` normalization,
+16-layer ViT (RMSNorm, Q/K per-head RMSNorm over 64 dims, 2D NEOX RoPE base 100, non-causal
+attention with scale 1.0, GEGLU FFN, post norms), 3x3 average pooling scaled by `sqrt(768)`,
+ungated RMSNorm and the `mm.input_projection` to 512 dims. Image sequences are framed as
+`<bos> <|image> [soft tokens] <image|> <eos>` like `mtmd`. The vision weight cache holds only
+`v.*` and `mm.input_projection` tensors (the `v.patch_embd.weight` F32 matrix included).
+
+`src/embed_jpeg.blood` adds a pure Blood baseline JPEG decoder: DQT/DHT/SOF0/SOF1/DRI/SOS
+parsing, canonical Huffman, direct 2D IDCT, libjpeg-style 3:1 triangle upsampling for 4:2:0
+and BT.601 YCbCr -> RGB. Against Pillow's decode of `photo.jpg`, 99.9% of channel values are
+identical (max diff 4, mean 0.096). `decode_image_rgb` sniffs the PNG/JPEG signature and
+`prepare_image` applies the same long-side / short-side sizing to both formats.
+
+`gemmatool imgcheck` compares against the llama.cpp b11461 image references (PNG and JPEG):
+
+| image | format | budget | soft tokens | cosine | time (release) |
+|---|---|---:|---:|---:|---:|
+| screen-280 | PNG | 280 | 273 | 0.99987370 | 14.6 s |
+| photo-140 | JPEG | 140 | 130 | 0.99973816 | 5.96 s |
+| frame-70 | JPEG | 70 | 63 | 0.99943173 | 2.58 s |
+
+`gemmatool imgprep <image.png|jpg> <budget> <out.rgb> [orig]` writes the resized RGB8 (or raw
+decoded RGB when `orig` is passed) for Pillow cross-checks.
+
+### EmbeddingGemma 2 audio encoder (gemma4a, ported, verified)
+
+`src/embed_audio.blood` ports the `gemma4a` audio Conformer from
+`mmproj-embeddinggemma-2-Q8_0.gguf`: WAV decoding (8/16/24/32-bit PCM, 32-bit float, any
+channel count, 16 kHz mono) and FLAC via the `flac` package, then the mtmd gemma4a front end:
+HTK 128-bin mel filterbank (fmin 0, fmax 8000, no area norm), 512-point DFT over a 320-sample
+periodic Hann window (hop 160) with magnitude spectra and `ln(max(x, 0.001))`; the subsampling
+stack (two 3x3 stride-2 convs + channel LayerNorm + ReLU, flattened to 1024 features, F32 input
+projection); 12 Conformer layers with dual half-step FFNs (SiLU, post RMSNorm, residual 0.5),
+chunked local attention (chunk 12, context 24, sinusoidal RPE 13 positions, tanh softcap 50,
+per-dim Q scale), causal depthwise conv (kernel 5) with GLU, all ClippableLinear weights
+clamped from the model's F32 clamp tensors; output projection 1024 -> 1536 + bias, RMSNorm
+without weight, and the `mm.a.input_projection` 1536 -> 512. Audio sequences are framed as
+`<bos> <|audio> [soft tokens] <audio|> <eos>`. The audio weight cache holds only `a.blk.*`,
+`a.pre_encode.out.weight`, `mm.a.input_projection.weight` (Q8_0 dequantized) and the F32
+`a.input_projection.weight`.
+
+`gemmatool audiocheck` compares against the llama.cpp b11461 reference (`speech.wav`, 4 s,
+100 soft tokens):
+
+| audio | soft tokens | cosine | time (release) |
+|---|---:|---:|---:|
+| speech | 100 | 0.99999958 | 2.18 s |
+
+`gemmatool audiotokens` and `gemmatool softcheck` dump/check intermediate soft-token rows.
+
+### macOS framework bridge (native/macos_media.m)
+
+`src/platform.blood` binds three C symbols compiled from `native/macos_media.m` (Obj-C ARC,
+linked frameworks Foundation, Vision, ImageIO, CoreGraphics, AudioToolbox):
+
+- `blood_digup_ocr`: VNRecognizeTextRequest (accurate, language correction, automatic language
+  detection) over CGImageSource; results joined by newlines.
+- `blood_digup_imageio_decode`: CGImageSource thumbnail with transform (EXIF orientation) and
+  max-pixel cap, drawn into an sRGB RGB8 buffer; verified on `photo.jpg` 1024x768 (mean channel
+  difference 0.21 vs Pillow).
+- `blood_digup_audio_wav`: ExtAudioFile to 16 kHz mono signed 16-bit PCM wrapped as an in-memory
+  WAV, then decoded by the in-tree WAV reader.
+- `blood_digup_pdf_page_count` / `blood_digup_pdf_render_page`: CGPDFDocument + CGBitmapContext
+  page rasterization on white at up to 1400 px on the long side (rotation-aware; verified on a
+  200x200 text page rendered at 600x600 with 906 text pixels and on a PIL image-only PDF).
+- `blood_digup_ocr_rgb`: Vision OCR directly on packed RGB8 pixels (used for rendered PDF pages).
+
+- `ffmpeg_audio` / `ffmpeg_video_frames` (in `src/platform.blood`): run `ffmpeg` through
+  `std.sys.run_bytes` and read binary stdout directly — `-f f32le` 16 kHz mono samples and
+  `-f image2pipe -c:v png` frames split on the PNG signature — so no temporary files are needed.
+
+All functions use a two-call probe pattern (an empty output buffer returns the required byte
+count) so Blood never handles raw pointers. `gemmatool ocr <image>`, `gemmatool imgio <in> <max> <out.rgb>`
+and `gemmatool pdfpage <pdf> <page> <max> <out.rgb>` exercise the bridge directly. Note: in the project's sandboxed build shell Vision (ANE cache) and
+AudioToolbox decoders are blocked by the sandbox, so OCR and MP3/AAC decoding degrade cleanly
+(empty OCR, skipped audio) there; ImageIO decoding was verified in that environment.
+
 ### Performance (Apple Silicon, CPU SIMD + PoolTasks)
 
-- Forward pass: query 12 tokens 0.35 s (was 3.29 s), document 38 tokens 1.04 s (was 7.33 s),
-  document-long 2039 tokens 66.6 s (was 467.5 s, ~7x faster).
-- CLI: indexing the 3-file sample takes 6.5 s (was 20 s); a hybrid search 2.6 s
-  (includes loading the 310 MB GGUF and building the f32 weight cache each run).
-- Next step: keep the model/cache resident (search helper process) and Metal GPU kernels.
+Release builds (`blood build --release`) are the fast path; dev builds are 5-7x slower on
+the same code:
+
+| workload | dev build | release build |
+|---|---:|---:|
+| text query (12 tokens) | 0.35 s | 0.068 s |
+| text document (38 tokens) | 1.04 s | 0.179 s |
+| text document-long (2039 tokens) | 66.6 s | 9.9 s |
+| image screen-280 (2457 patches -> 273 soft tokens) | 69.8 s | 14.6 s |
+| image photo-140 (130 soft tokens) | - | 5.96 s |
+| image frame-70 (63 soft tokens) | - | 2.58 s |
+| audio speech (100 soft tokens + text forward) | - | 2.18 s |
+
+- Binary size: `digup` release 4.8 MB, `gemmatool` release 669 KB (dev builds 16 MB / 6.1 MB).
+- CLI: indexing one 1440x900 PNG screenshot takes ~16.8 s in release and a 1024x768 JPEG
+  photo ~7.6 s (includes loading the 310 MB text model + 554 MB mmproj and building the f32
+  caches); keyword search on the image index 0.3 s. A 4 s WAV/FLAC audio file indexes in
+  ~3.7-4 s; a PDF + WebP pair in ~8 s; FLAC + progressive JPEG in ~10 s; a one-page scanned
+  PDF ~15.6 s; a 4 s video with sound + an MP3 in ~8.5 s (frames + audio windows). Text-only
+  indexing of the 3-file sample takes 6.5 s (dev).
+- Next steps: a CLI-side resident helper process (the GUI now keeps the model/cache resident in
+  its own worker), Metal GPU kernels, and caching the vision projection per file mtime.
 
 Document extractors (ported): `src/office.blood` reads Office Open XML / OpenDocument
 archives with a minimal built-in ZIP reader (stored + raw deflate) and an XML event scanner:
@@ -55,11 +194,61 @@ docx/odt paragraphs, xlsx/ods sheets (name + rows, shared strings), pptx/odp sli
 notes; RTF strips control words with Windows-1252 escapes. Encrypted OLE documents fail as
 password-protected.
 
-Not yet ported:
-1. Vision and audio encoders (`mmproj-embeddinggemma-2-Q8_0.gguf`) and the multimodal input pipeline.
-2. Code-search specifics (definition-line `focus`, `codePlace`).
-3. PDF (text + page render), images (HEIC), audio/video extractors.
-4. Native UI via `pkg/ui`.
+Not yet ported (large architectural work):
+1. GUI parity extras: folder onboarding and settings (the search window now embeds queries with
+   a resident model and shows image/PDF/video thumbnail previews).
+2. CLI-side resident model/cache helper process (avoid reloading per CLI run) and Metal GPU
+   kernels.
+
+## Native GUI (digupui / pkg/ui)
+
+`src/digupui.blood` is a native macOS desktop app built with `pkg/ui` and modelled on DigUp's
+search panel: a header with the DigUp wordmark and status, a large search field
+("Describe it: payment error screenshot  or  code: retry with backoff") with a Search button,
+a left result list (thumbnail, file name, kind/segment, bm25 or code location/focus, excerpt),
+a right detail pane with a thumbnail preview plus `Open` and `Reveal in Finder` actions (via
+`open` / `open -R`), and a status line. Queries run hybrid search on the main index (`DIGUP_DB`
+or `~/.digup/index.sqlite`): when the text model is installed (`DIGUP_MODELS` or DigUp's Models
+folder) the query is embedded with `query_prompt` and ranked by semantic z-score + word
+coverage (z/cos shown per row); without the model it falls back to FTS5 keywords and says
+"words only". A `code:` prefix routes to `code.sqlite` beside it with the code-retrieval prompt
+and definition-line focus. Enter submits, Up/Down moves the selection, and Open/Reveal run
+`open` through `std.sys.Process`. On start the window probes the main/code indexes and the text
+model: the header status says whether the index is ready (and whether `code.sqlite` exists),
+the Info button opens a pane with the main index path, code index path and model path, and a
+footer shows key hints plus the shown/total result count. A "Show:" chip row filters results by
+kind (All, Doc, Image, Audio, Video, Code); Up/Down skips filtered-out rows and selecting a chip
+jumps to the first matching hit.
+
+The window runs its own loop (`Window.open` + `Scene.step_host_with` + `Window.poll_window` /
+`route_event_with` / `present`) instead of `ui.app.run`, which lets it hold long-lived state
+across frames and upload textures while the loop is running:
+
+- **Resident model cache**: a background worker (`model_worker`) parses
+  `embeddinggemma-2-Q8_0.gguf` and builds its dequantized f32 `WeightCache` once at startup and
+  sends both through a channel to the UI thread, where they stay in `State` for the life of the
+  window. Searches reuse the resident model instead of reloading 310 MB per query (roughly
+  70 ms per query in release after the one-time load; the status/info pane shows
+  "text model ready (resident)"). While it loads, queries fall back to words only.
+- **Thumbnail previews**: a second background worker (`preview_worker`, woken via
+  `blood_ui_post_event`) renders result thumbnails off the UI thread through
+  `src/preview.blood` — images/screenshots decode and downscale (`preview_image_bytes`, SVG and
+  ImageIO-only formats included), PDFs render the matched page (`pdf_render_page`, `loc` is the
+  1-based page), and videos grab one frame at the matched second (`ffmpeg_video_frame` with
+  fast `-ss` seek + PNG pipe). The UI thread uploads returned RGBA8 pixels with
+  `Window.upload_image` (96 px row thumbnails, up to 768 px detail preview, cached by
+  kind/path/loc, released on eviction/close).
+
+```sh
+$B --db $S build --release -o digup-gui digupui.main   # 7.2 MB
+./digup-gui
+```
+
+`ui` (with `allow_ffi: true` and the `blood_ui_live_relayout_cb` callback) and `ui.tokens` are
+dependencies; the GUI links the same `native/macos_media.m` bridge and process capability as
+the CLI, and binds `blood_ui_post_event` as a `shareable extern service` for worker wake-ups.
+Inside the sandboxed build shell the window host cannot connect (`digup-gui` exits with code 2
+and an NSXPC listener error), so visual verification needs a normal desktop terminal.
 
 ## Build and test
 
@@ -73,8 +262,9 @@ B=$PWD/.tools/blood-0.0.26/blood
 S=/Users/sternelee/www/github/blood/.digup-store
 $B --db $S check
 $B --db $S test
-$B --db $S build --dev -o /Users/sternelee/www/github/blood/.digup-digup-bin
-$B --db $S build --dev -o /Users/sternelee/www/github/blood/.digup-gemmatool gemmatool.main
+$B --db $S build --release -o /Users/sternelee/www/github/blood/.digup-digup-bin
+$B --db $S build --release -o /Users/sternelee/www/github/blood/.digup-gemmatool gemmatool.main
+$B --db $S build --release -o digup-gui digupui.main
 ```
 
 Outside that sandbox, plain `blood check` / `blood test` / `blood build` work in this checkout.
@@ -83,7 +273,7 @@ Outside that sandbox, plain `blood check` / `blood test` / `blood build` work in
 ## Layout
 
 ```
-package.blood   package manifest (deps: bsqlite; caps include Scheduler for PoolTasks)
+package.blood   package manifest (deps: bsqlite, image, pdf, flac, svg, ui, ui.tokens; caps include Scheduler and Process; ffi bridge)
 src/
   model.blood          FileKind, SegmentKind, Modality, IndexOptions, prompts
   rules.blood          classification, secrets, screenshots, project markers, skip rules
@@ -91,15 +281,24 @@ src/
   chunk.blood          clean_text, chunks(1800/200), excerpt
   crawler.blood        folder walk, project roots, dataset detection
   store.blood          SQLite schema, files/segments/vectors/FTS5
+  code.blood           code line stretches, repo titles, code_definition/first_line, identifiers
   extract.blood        text + HTML extraction, dispatch to office/rtf
   office.blood         ZIP reader, XML scanner, docx/odt/xlsx/ods/pptx/odp + RTF text
-  indexer.blood        crawl -> extract -> chunk -> embed -> store
+  indexer.blood        crawl -> extract/chunk/embed (text, code, PDF, images, WAV/FLAC audio) -> store
   hybrid.blood         hybrid ranking (z-score + coverage + boosts)
   embed_gguf.blood     GGUF v3 reader, f16/bf16, vector f16 encode/decode
   embed_tokenizer.blood gemma4 BPE tokenizer
   embed_cache.blood    dequantized f32 weight cache
   embed_gemma.blood    gemma-embedding2 forward (parallel matmul/attention)
-  gemmatool.blood      tok / embed / check dev tool
+  embed_mmproj.blood   mmproj GGUF loader for the gemma4v vision tower
+  embed_image.blood    PNG/JPEG codecs, image pkg / ImageIO / SVG fallbacks, prepare sizing, bicubic resize, 2D RoPE, gemma4v vision + projection
+  embed_jpeg.blood     baseline JPEG decoder (Huffman, IDCT, 4:2:0 triangle upsample, YCbCr -> RGB)
+  embed_audio.blood    WAV/FLAC decode, gemma4a log-mel front end, Conformer tower, embed_audio
+  platform.blood       macOS bridge wrappers (Vision OCR, ImageIO, AudioToolbox) and MacMedia extern service
+  gemmatool.blood      tok / embed / check / imgcheck / imgprep / audiocheck / ocr / imgio / pdfpage dev tool
+  preview.blood        GUI preview rendering: image/PDF page/video frame -> bounded RGBA8, fit_preview
   main.blood           CLI
+  digupui.blood        native desktop GUI (pkg/ui): custom window loop, resident model cache, thumbnails
+native/macos_media.m   C/Obj-C framework bridge (Vision, ImageIO, AudioToolbox)
 examples/sample/       smoke-test documents
 ```

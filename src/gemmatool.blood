@@ -1,11 +1,11 @@
 namespace gemmatool
 
 priv fn tool_usage() -> str {
-    "gemmatool tok <model.gguf> <text-file>\ngemmatool embed <model.gguf> <text-file>\ngemmatool check <model.gguf> <vectors.json> [name]\n"
+    "gemmatool tok <model.gguf> <text-file>\ngemmatool embed <model.gguf> <text-file>\ngemmatool check <model.gguf> <vectors.json> [name]\ngemmatool imgcheck <model.gguf> <mmproj.gguf> <image.png|jpg> <budget> <vectors.json> <name>\ngemmatool imgprep <image.png|jpg> <budget> <out.rgb> [orig]\ngemmatool audiocheck <model.gguf> <mmproj.gguf> <audio.wav> <vectors.json> <name>\ngemmatool audiotokens <mmproj.gguf> <audio.wav> <out.f32> [mel|samples]\ngemmatool softcheck <model.gguf> <rows.f32> <n> <vectors.json> <name>\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    let rc: u8 = provide { std.tasks.PoolTasks } {
+    let rc: u8 = provide { std.tasks.PoolTasks, digup.MacMedia, std.sys.SystemProcess } {
         try {
             run()?
         } catch {
@@ -69,13 +69,137 @@ priv fn cosine(a: Vec<f32>, b: Vec<f32>) -> f32 {
     s.to_f32()
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, digup.MacMedia } fails { std.sys.IoError, std.Malformed } {
     let a = std.os.args()
     if a.len() < 3 {
         std.sys.Stdio.write_out(tool_usage())?
         return 2
     }
     let cmd = a[0]
+    if cmd == "imgprep" {
+        if a.len() < 4 {
+            std.sys.Stdio.write_out(tool_usage())?
+            return 2
+        }
+        let png = std.sys.Fs.read(a[1])?
+        let budget = std.num.parse_u64(a[2]) ?? 280
+        let img = match digup.decode_image_rgb(png.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.Stdio.eprintln("image decode failed: ${e}"); return 1 },
+        }
+        if a.len() > 4 && a[4] == "orig" {
+            std.sys.Fs.write(a[3], img.rgb.clone())?
+            std.sys.Stdio.write_out("original ${img.w}x${img.h}\n")?
+            return 0
+        }
+        let target = match digup.target_size(img.h, img.w, budget) {
+            .Some(t) => t,
+            .None => { std.sys.Stdio.eprintln("too thin"); return 1 },
+        }
+        let H = target.0
+        let W = target.1
+        let resized = if H == img.h && W == img.w { img.rgb.clone() } else { digup.resize_bicubic(img.rgb.view_of(), img.w, img.h, W, H) }
+        std.sys.Fs.write(a[3], resized)?
+        std.sys.Stdio.write_out("original ${img.w}x${img.h} target ${W}x${H}\n")?
+        return 0
+    }
+    if cmd == "audiotokens" {
+        if a.len() < 4 {
+            std.sys.Stdio.write_out(tool_usage())?
+            return 2
+        }
+        let mp = digup.load_mmproj(a[1])?
+        let wav = std.sys.Fs.read(a[2])?
+        let samples = match digup.decode_wav(wav.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.Stdio.eprintln("decode_wav failed: ${e}"); return 1 },
+        }
+        let outb: Vec<u8> = []
+        if a.len() > 4 && a[4] == "samples" {
+            for v in samples.view_of() {
+                let bits = std.f32.to_bits(v)
+                outb.push((bits & 255u32).to_u8())
+                outb.push(((bits >> 8u32) & 255u32).to_u8())
+                outb.push(((bits >> 16u32) & 255u32).to_u8())
+                outb.push(((bits >> 24u32) & 255u32).to_u8())
+            }
+            std.sys.Fs.write(a[3], outb)?
+            std.sys.Stdio.write_out("samples ${samples.len()}\n")?
+            return 0
+        }
+        if a.len() > 4 && a[4] == "mel" {
+            let mel = match digup.audio_mel(samples.view_of()) {
+                .Ok(m) => m,
+                .Err(e) => { std.sys.Stdio.eprintln("audio_mel failed: ${e}"); return 1 },
+            }
+            for v in mel.data.view_of() {
+                let bits = std.f32.to_bits(v)
+                outb.push((bits & 255u32).to_u8())
+                outb.push(((bits >> 8u32) & 255u32).to_u8())
+                outb.push(((bits >> 16u32) & 255u32).to_u8())
+                outb.push(((bits >> 24u32) & 255u32).to_u8())
+            }
+            std.sys.Fs.write(a[3], outb)?
+            std.sys.Stdio.write_out("mel ${mel.n_len}x128 samples ${samples.len()}\n")?
+            return 0
+        }
+        let mp_cache = digup.build_audio_cache(mp.g)
+        let ae = match digup.audio_embed(mp, mp_cache, samples.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.Stdio.eprintln("audio_embed failed: ${e}"); return 1 },
+        }
+        for v in ae.rows.view_of() {
+            let bits = std.f32.to_bits(v)
+            outb.push((bits & 255u32).to_u8())
+            outb.push(((bits >> 8u32) & 255u32).to_u8())
+            outb.push(((bits >> 16u32) & 255u32).to_u8())
+            outb.push(((bits >> 24u32) & 255u32).to_u8())
+        }
+        std.sys.Fs.write(a[3], outb)?
+        std.sys.Stdio.write_out("rows ${ae.n_tokens}x512 samples ${samples.len()}\n")?
+        return 0
+    }
+    if cmd == "pdfpage" {
+        if a.len() < 5 {
+            std.sys.Stdio.write_out(tool_usage())?
+            return 2
+        }
+        let raw = std.sys.Fs.read(a[1])?
+        let pi = std.num.parse_u64(a[2]) ?? 0u64
+        let maxp = std.num.parse_u64(a[3]) ?? 1400u64
+        let img = match digup.pdf_render_page(raw.view_of(), pi, maxp) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.Stdio.eprintln("pdf render failed: ${e}"); return 1 },
+        }
+        std.sys.Fs.write(a[4], img.rgb.clone())?
+        std.sys.Stdio.write_out("page ${pi + 1u64}/${digup.pdf_page_count(raw.view_of())} ${img.w}x${img.h}\n")?
+        return 0
+    }
+    if cmd == "ocr" {
+        if a.len() < 2 {
+            std.sys.Stdio.write_out(tool_usage())?
+            return 2
+        }
+        let raw = std.sys.Fs.read(a[1])?
+        let text = digup.ocr_text(raw.view_of())
+        std.sys.Stdio.write_out("${text}\n")?
+        return 0
+    }
+    if cmd == "imgio" {
+        if a.len() < 4 {
+            std.sys.Stdio.write_out(tool_usage())?
+            return 2
+        }
+        let raw = std.sys.Fs.read(a[1])?
+        let maxp = std.num.parse_u64(a[2]) ?? 0u64
+        let img = match digup.imageio_rgb(raw.view_of(), maxp) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.Stdio.eprintln("imageio failed: ${e}"); return 1 },
+        }
+        std.sys.Fs.write(a[3], img.rgb.clone())?
+        std.sys.Stdio.write_out("imageio ${img.w}x${img.h}\n")?
+        return 0
+    }
     let g = digup.load_gguf(a[1])?
     if cmd == "tok" {
         let text = std.sys.Fs.read_text(a[2])?
@@ -93,6 +217,95 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Ta
         print_vec(mut out, v)
         std.sys.Stdio.write_out(out)?
         return 0
+    }
+    if cmd == "imgcheck" {
+        if a.len() < 7 {
+            std.sys.Stdio.write_out(tool_usage())?
+            return 2
+        }
+        let mp = digup.load_mmproj(a[2])?
+        let mp_cache = digup.build_vision_cache(mp.g)
+        let png = std.sys.Fs.read(a[3])?
+        let budget = std.num.parse_u64(a[4]) ?? 280
+        let json = std.sys.Fs.read_text(a[5])?
+        let name = a[6].clone()
+        let cache = digup.build_weight_cache(g)
+        let started = std.perf.now_ns()
+        let emb = match digup.embed_image(g, cache, mp, mp_cache, png.view_of(), budget) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("embed_image failed: ${e}")
+                return 1
+            },
+        }
+        let ms = (std.perf.now_ns() - started) / 1_000_000
+        let ref = find_ref_vector(json, name)
+        let c = cosine(emb, ref)
+        let out: str = "${name}: cosine ${c.to_f64()} (${ms} ms) ${if c >= 0.999f32 { "OK" } else { "FAIL" }}\n"
+        std.sys.Stdio.write_out(out)?
+        if c >= 0.999f32 { return 0 }
+        return 1
+    }
+    if cmd == "audiocheck" {
+        if a.len() < 6 {
+            std.sys.Stdio.write_out(tool_usage())?
+            return 2
+        }
+        let mp = digup.load_mmproj(a[2])?
+        let mp_cache = digup.build_audio_cache(mp.g)
+        let wav = std.sys.Fs.read(a[3])?
+        let json = std.sys.Fs.read_text(a[4])?
+        let name = a[5].clone()
+        let cache = digup.build_weight_cache(g)
+        let started = std.perf.now_ns()
+        let emb = match digup.embed_audio(g, cache, mp, mp_cache, wav.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("embed_audio failed: ${e}")
+                return 1
+            },
+        }
+        let ms = (std.perf.now_ns() - started) / 1_000_000
+        let ref = find_ref_vector(json, name)
+        let c = cosine(emb, ref)
+        let out: str = "${name}: cosine ${c.to_f64()} (${ms} ms) ${if c >= 0.999f32 { "OK" } else { "FAIL" }}\n"
+        std.sys.Stdio.write_out(out)?
+        if c >= 0.999f32 { return 0 }
+        return 1
+    }
+    if cmd == "softcheck" {
+        if a.len() < 6 {
+            std.sys.Stdio.write_out(tool_usage())?
+            return 2
+        }
+        let raw = std.sys.Fs.read(a[2])?
+        let n = std.num.parse_u64(a[3]) ?? 0u64
+        let json = std.sys.Fs.read_text(a[4])?
+        let name = a[5].clone()
+        if n == 0u64 || raw.len() != n * 512u64 * 4u64 {
+            std.sys.Stdio.eprintln("softcheck: rows file must hold n * 512 f32 values")
+            return 1
+        }
+        let rows: buf<f32> = std.buf.filled(n * 512u64, 0.0f32)
+        let i: u64 = 0
+        while i < n * 512u64 {
+            let at = i * 4u64
+            let bits = raw[at].to_u32() | (raw[at + 1u64].to_u32() << 8) | (raw[at + 2u64].to_u32() << 16) | (raw[at + 3u64].to_u32() << 24)
+            rows.set(i, std.f32.from_bits(bits))
+            i += 1u64
+        }
+        let cache = digup.build_weight_cache(g)
+        let beg = match g.token_to_id.lookup_str("<|audio>") { .Some(id) => id, .None => 256000u32 }
+        let end = match g.token_to_id.lookup_str("<audio|>") { .Some(id) => id, .None => 258883u32 }
+        let started = std.perf.now_ns()
+        let v = digup.embed_soft_rows(g, cache, rows.slice(0, n * 512u64), n, beg, end)
+        let ms = (std.perf.now_ns() - started) / 1_000_000
+        let ref = find_ref_vector(json, name)
+        let c = cosine(v, ref)
+        let out: str = "${name}: cosine ${c.to_f64()} (${ms} ms) ${if c >= 0.999f32 { "OK" } else { "FAIL" }}\n"
+        std.sys.Stdio.write_out(out)?
+        if c >= 0.999f32 { return 0 }
+        return 1
     }
     if cmd == "check" {
         let json = std.sys.Fs.read_text(a[2])?

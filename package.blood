@@ -3,6 +3,22 @@ Package {
     name: "digup"
     version: "0.1.0"
     entry: "digup.main"
-    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
-    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler, .Process]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "pdf", source: .Blood },
+        Dep { name: "flac", source: .Blood },
+        Dep { name: "svg", source: .Blood },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["blood_digup_*", "blood_ui_post_event"]
+        macos: Link {
+            c_sources: ["native/macos_media.m"]
+            c_flags: ["-std=c11", "-fobjc-arc"]
+            frameworks: ["Foundation", "Vision", "ImageIO", "CoreGraphics", "AudioToolbox", "CoreFoundation"]
+        }
+    }
 }

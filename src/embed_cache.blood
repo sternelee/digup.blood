@@ -90,3 +90,145 @@ pub fn cache_find(c: WeightCache, name: str) -> i64 {
     }
     -1i64
 }
+
+/// Builds the f32 cache for the gemma4v vision tower: Q8_0 matrices under v.blk.* and
+/// mm.input_projection.weight, plus the F32 patch embedding matrix (768x768).
+pub fn build_vision_cache(g: Gguf) -> WeightCache {
+    let gb: [u8] = g.bytes
+    let total: u64 = 0u64
+    let i: u64 = 0
+    while i < g.tensors.len() {
+        let m = g.metas[i]
+        let name = g.tensors[i]
+        if m.ty == 8u32 && (name.starts_with("v.blk.") || name == "mm.input_projection.weight") {
+            total += m.d0 * m.d1
+        } else if name == "v.patch_embd.weight" {
+            total += 768u64 * 768u64
+        }
+        i += 1
+    }
+    let flat: buf<f32> = std.buf.filled(total, 0.0f32)
+    let cache = WeightCache { flat, names: [], starts: [], n_ins: [], n_outs: [] }
+    let cursor: u64 = 0u64
+    let j: u64 = 0
+    while j < g.tensors.len() {
+        let m = g.metas[j]
+        let name = g.tensors[j]
+        if m.ty == 8u32 && (name.starts_with("v.blk.") || name == "mm.input_projection.weight") {
+            let n_in = m.d0
+            let n_out = m.d1
+            cache.names.push(name.clone())
+            cache.starts.push(cursor)
+            cache.n_ins.push(n_in)
+            cache.n_outs.push(n_out)
+            let off = g.data_start + m.offset
+            let row_bytes = (n_in / 32u64) * 34u64
+            let o: u64 = 0
+            while o < n_out {
+                let row_off = off + o * row_bytes
+                let base = cursor + o * n_in
+                let bi: u64 = 0
+                while bi < n_in / 32u64 {
+                    let bp = row_off + bi * 34u64
+                    let d = f16_to_f32(le_u16(gb, bp))
+                    let k: u64 = 0
+                    while k < 32u64 {
+                        let qv = gb[bp + 2u64 + k]
+                        let qf: f32 = if qv >= 128u8 { qv.to_f32() - 256.0f32 } else { qv.to_f32() }
+                        cache.flat.set(base + bi * 32u64 + k, qf * d)
+                        k += 1
+                    }
+                    bi += 1
+                }
+                o += 1
+            }
+            cursor += n_in * n_out
+        } else if name == "v.patch_embd.weight" {
+            cache.names.push(name.clone())
+            cache.starts.push(cursor)
+            cache.n_ins.push(768u64)
+            cache.n_outs.push(768u64)
+            let off = g.data_start + m.offset
+            let k: u64 = 0
+            while k < 589824u64 {
+                cache.flat.set(cursor + k, le_f32(gb, off + k * 4u64))
+                k += 1
+            }
+            cursor += 589824u64
+        }
+        j += 1
+    }
+    cache
+}
+
+/// Builds the f32 cache for the gemma4a audio conformer: Q8_0 matrices under a.blk.* and
+/// a.pre_encode.out.weight and mm.a.input_projection.weight, plus the F32 input projection
+/// (a.input_projection.weight, 1024x1024).
+pub fn build_audio_cache(g: Gguf) -> WeightCache {
+    let gb: [u8] = g.bytes
+    let total: u64 = 0u64
+    let i: u64 = 0
+    while i < g.tensors.len() {
+        let m = g.metas[i]
+        let name = g.tensors[i]
+        if m.ty == 8u32 && (name.starts_with("a.blk.") || name == "a.pre_encode.out.weight" || name == "mm.a.input_projection.weight") {
+            total += m.d0 * m.d1
+        } else if name == "a.input_projection.weight" {
+            total += 1048576u64
+        }
+        i += 1
+    }
+    let flat: buf<f32> = std.buf.filled(total, 0.0f32)
+    let cache = WeightCache { flat, names: [], starts: [], n_ins: [], n_outs: [] }
+    let cursor: u64 = 0u64
+    let j: u64 = 0
+    while j < g.tensors.len() {
+        let m = g.metas[j]
+        let name = g.tensors[j]
+        if m.ty == 8u32 && (name.starts_with("a.blk.") || name == "a.pre_encode.out.weight" || name == "mm.a.input_projection.weight") {
+            let n_in = m.d0
+            let n_out = m.d1
+            cache.names.push(name.clone())
+            cache.starts.push(cursor)
+            cache.n_ins.push(n_in)
+            cache.n_outs.push(n_out)
+            let off = g.data_start + m.offset
+            let row_bytes = (n_in / 32u64) * 34u64
+            let o: u64 = 0
+            while o < n_out {
+                let row_off = off + o * row_bytes
+                let base = cursor + o * n_in
+                let bi: u64 = 0
+                while bi < n_in / 32u64 {
+                    let bp = row_off + bi * 34u64
+                    let d = f16_to_f32(le_u16(gb, bp))
+                    let k: u64 = 0
+                    while k < 32u64 {
+                        let qv = gb[bp + 2u64 + k]
+                        let qf: f32 = if qv >= 128u8 { qv.to_f32() - 256.0f32 } else { qv.to_f32() }
+                        cache.flat.set(base + bi * 32u64 + k, qf * d)
+                        k += 1u64
+                    }
+                    bi += 1u64
+                }
+                o += 1u64
+            }
+            cursor += n_in * n_out
+        } else if name == "a.input_projection.weight" {
+            cache.names.push(name.clone())
+            cache.starts.push(cursor)
+            cache.n_ins.push(1024u64)
+            cache.n_outs.push(1024u64)
+            let off = g.data_start + m.offset
+            let k: u64 = 0
+            while k < 1048576u64 {
+                cache.flat.set(cursor + k, le_f32(gb, off + k * 4u64))
+                k += 1u64
+            }
+            cursor += 1048576u64
+        }
+        j += 1
+    }
+    cache
+}
+

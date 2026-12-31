@@ -1,0 +1,93 @@
+/// Preview and thumbnail rendering for the DigUp GUI: turns an indexed file (image, screenshot,
+/// PDF page or video frame) into bounded packed RGBA8 pixels the window can upload with
+/// `Window.upload_image`. Used by the GUI's background preview worker; no UI types here.
+namespace digup
+
+/// Packed RGBA8 preview (straight alpha, sRGB), long side at most `max_pixel`.
+pub struct PreviewRgba { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+priv fn rgb_to_rgba(img: ImageRgb) -> PreviewRgba {
+    let n = img.w * img.h
+    let rgba: Vec<u8> = Vec.with_capacity_u8(n * 4u64)
+    let src: [u8] = img.rgb
+    let i: u64 = 0
+    while i < n {
+        let b = i * 3u64
+        rgba.push(src[b])
+        rgba.push(src[b + 1u64])
+        rgba.push(src[b + 2u64])
+        rgba.push(255u8)
+        i += 1u64
+    }
+    PreviewRgba { w: img.w, h: img.h, rgba }
+}
+
+priv fn is_imageio_only_ext(ext: str) -> bool {
+    ext == "heic" || ext == "heif" || ext == "avif" || ext == "jp2" || ext == "jxl"
+        || ext == "cr2" || ext == "nef" || ext == "arw" || ext == "dng" || ext == "raf" || ext == "orf" || ext == "rw2"
+}
+
+/// Renders an image file (any extension the indexer decodes) at most `max_pixel` on its long
+/// side. Small pictures are kept at native size (min side 0).
+pub fn preview_image_bytes(bytes: [u8], ext: str, max_pixel: u64) -> Result<ImageRgb, str> needs { MacMedia } {
+    if ext == "svg" {
+        return prepare_svg(bytes, max_pixel, 0u64)
+    }
+    if is_imageio_only_ext(ext) {
+        return prepare_image_io(bytes, max_pixel, 0u64)
+    }
+    prepare_image(bytes, max_pixel, 0u64)
+}
+
+/// Renders one page (1-based `page`) of a PDF at most `max_pixel` on its long side.
+pub fn preview_pdf_page(bytes: [u8], page: u64, max_pixel: u64) -> Result<ImageRgb, str> needs { MacMedia } {
+    let total = pdf_page_count(bytes)
+    if total == 0u64 { return .Err("unreadable PDF") }
+    let want = if page == 0u64 { 1u64 } else { page }
+    let idx = if want > total { total - 1u64 } else { want - 1u64 }
+    pdf_render_page(bytes, idx, max_pixel)
+}
+
+/// Produces the preview thumbnail for a result: images/screenshots decode and resize, PDFs
+/// render the matched page (`loc`, 1-based), videos grab the matched frame (`loc` seconds).
+/// Audio, documents and code have no picture and return `.Err`.
+pub fn render_preview(kind: FileKind, path: str, loc: Option<f64>, max_pixel: u64) -> Result<PreviewRgba, str> needs { std.sys.Fs, MacMedia, std.sys.Process } {
+    let cap = if max_pixel == 0u64 { 384u64 } else { max_pixel }
+    match kind {
+        .Screenshot | .Image => {
+            let ext = extension_of(path)
+            let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+            let bytes = match got { .Some(v) => v, .None => return .Err("unreadable image") }
+            match preview_image_bytes(bytes.view_of(), ext, cap) {
+                .Ok(img) => .Ok(rgb_to_rgba(img)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Pdf => {
+            let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+            let bytes = match got { .Some(v) => v, .None => return .Err("unreadable PDF") }
+            let page = match loc { .Some(v) => v.to_u64(), .None => 1u64 }
+            match preview_pdf_page(bytes.view_of(), page, cap) {
+                .Ok(img) => .Ok(rgb_to_rgba(img)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Video => {
+            let at = match loc { .Some(v) => v, .None => 0.0f64 }
+            match ffmpeg_video_frame(path, at, cap) {
+                .Ok(img) => .Ok(rgb_to_rgba(img)),
+                .Err(e) => .Err(e),
+            }
+        },
+        _ => .Err("no preview"),
+    }
+}
+
+/// Size of the thumbnail box that keeps `w`x`h` inside `max_w`x`max_h` without distortion.
+pub fn fit_preview(pre_w: u64, pre_h: u64, max_w: f32, max_h: f32) -> (f32, f32) {
+    if pre_w == 0u64 || pre_h == 0u64 || max_w <= 0.0 || max_h <= 0.0 { return (0.0, 0.0) }
+    let sw = max_w / pre_w.to_f32()
+    let sh = max_h / pre_h.to_f32()
+    let s = if sw < sh { sw } else { sh }
+    (pre_w.to_f32() * s, pre_h.to_f32() * s)
+}

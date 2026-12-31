@@ -14,6 +14,7 @@ pub struct RankedHit {
     pub loc_end: Option<f64>,
     pub excerpt: Option<str>,
     pub segment_id: i64,
+    pub focus: Option<u64>,
 }
 
 @derive(Copy)
@@ -219,7 +220,13 @@ priv fn mod_index(m: Modality) -> u64 {
 /// queries halve meaning and double words.
 pub fn hybrid_search(mut db: bsqlite.Database, query: str, limit: u64, query_vec: Option<Vec<f32>>, is_code: bool) -> Vec<RankedHit> needs { std.sys.Fs } fails { bsqlite.Error } {
     let terms = query_terms(query)
-    let patterns = query_patterns(terms.view_of())
+    let ident: Option<Vec<str>> = if is_code { code_identifier(query) } else { .None }
+    let patterns: Vec<str> = []
+    if ident is .Some(idw) {
+        patterns.push(code_phrase(idw.view_of()))
+    } else {
+        patterns = query_patterns(terms.view_of())
+    }
     // 1. Keyword matches and per-file coverage.
     let key_matches: Vec<KeyMatch> = []
     let cov: Vec<FileCount> = []
@@ -326,7 +333,7 @@ pub fn hybrid_search(mut db: bsqlite.Database, query: str, limit: u64, query_vec
         fi += 1
     }
     let hints = kind_hints(query)
-    let lookup = is_lookup(terms.view_of())
+    let lookup = is_lookup(terms.view_of()) || (ident is .Some(_))
     let base_ww = if is_code { 1.0f64 } else { 2.0f64 }
     let meaning_w = if lookup { 0.5f64 } else { 1.0f64 }
     let words_w = if lookup { base_ww * 2.0f64 } else { base_ww }
@@ -383,16 +390,66 @@ pub fn hybrid_search(mut db: bsqlite.Database, query: str, limit: u64, query_vec
             match keyword { .Some(k) => k.1, .None => 0i64 }
         }
         if seg_id == 0 { continue }
+        let seg_final: i64 = seg_id
+        let focus: Option<u64> = .None
+        if is_code {
+            let qtrim = query.trim()
+            let name = if qtrim.ends_with("()") { qtrim[0..(qtrim.len - 2u64)].clone() } else { qtrim.clone() }
+            let def_found = false
+            if ident is .Some(_idw) {
+                let srs2 = db.query_params("SELECT id, loc FROM segments WHERE file = ? AND kind = 'lines' ORDER BY loc LIMIT 300", [bsqlite.OwnedVal.Int(file)])?
+                let mut_best_strength: u64 = 0u64
+                let mut_best_seg: i64 = -1i64
+                let mut_best_line: u64 = 0u64
+                let ri: u64 = 0
+                while ri < srs2.len() {
+                    if srs2.get(ri) is .Some(row) {
+                        let sid = val_i64(row.vals.get_view(0))
+                        let loc_v = val_opt_f64(row.vals.get_view(1)) ?? 1.0f64
+                        let first_line = loc_v.to_u64()
+                        let brs = db.query_params("SELECT body FROM fts WHERE rowid = ?", [bsqlite.OwnedVal.Int(sid)])?
+                        let body = val_str(brs.cell(0, 0))
+                        if code_definition(name, body, first_line) is .Some(res) {
+                            let strength = res.1
+                            if strength > mut_best_strength {
+                                mut_best_strength = strength
+                                mut_best_seg = sid
+                                mut_best_line = res.0
+                            }
+                            if strength == 2u64 { break }
+                        }
+                    }
+                    ri += 1
+                }
+                if mut_best_seg > 0i64 {
+                    seg_final = mut_best_seg
+                    focus = .Some(mut_best_line)
+                    def_found = true
+                }
+            }
+            if !def_found {
+                let words_here = match keyword { .Some(k) => k.1 == seg_id, .None => false }
+                if words_here || (ident is .Some(_)) {
+                    let brs = db.query_params("SELECT body FROM fts WHERE rowid = ?", [bsqlite.OwnedVal.Int(seg_final)])?
+                    let body = val_str(brs.cell(0, 0))
+                    let srs3 = db.query_params("SELECT loc FROM segments WHERE id = ?", [bsqlite.OwnedVal.Int(seg_final)])?
+                    let first_line = (val_opt_f64(srs3.cell(0, 0)) ?? 1.0f64).to_u64()
+                    let wish: Vec<str> = []
+                    if ident is .Some(_) { wish.push(std.text.ascii_lower_str(name)) } else { for t in terms.view_of() { wish.push(t.clone()) } }
+                    if code_first_line(wish.view_of(), body, first_line) is .Some(line) { focus = .Some(line) }
+                }
+            }
+        }
         let path = val_str(db.query_params("SELECT path FROM files WHERE id = ?", [bsqlite.OwnedVal.Int(file)])?.cell(0, 0))
         let kind = match find_kind(filekinds.view_of(), file) { .Some(k) => k, .None => FileKind.Doc }
-        let srs = db.query_params("SELECT kind, loc, loc_end, excerpt FROM segments WHERE id = ?", [bsqlite.OwnedVal.Int(seg_id)])?
+        let srs = db.query_params("SELECT kind, loc, loc_end, excerpt FROM segments WHERE id = ?", [bsqlite.OwnedVal.Int(seg_final)])?
         let seg_kind = match SegmentKind.from_str(val_str(srs.cell(0, 0))) { .Some(k) => k, .None => SegmentKind.Chunk }
         let loc = val_opt_f64(srs.cell(0, 1))
         let loc_end = val_opt_f64(srs.cell(0, 2))
         let mut_excerpt = val_opt_str(srs.cell(0, 3))
         if mut_excerpt is .None {
             if keyword is .Some(k) {
-                if k.1 == seg_id { mut_excerpt = k.2.clone() }
+                if k.1 == seg_final { mut_excerpt = k.2.clone() }
             }
         }
         let z: Option<f64> = match semantic { .Some(s) => .Some(s.z), .None => .None }
@@ -400,7 +457,7 @@ pub fn hybrid_search(mut db: bsqlite.Database, query: str, limit: u64, query_vec
         let krank: Option<u64> = match keyword { .Some(k) => .Some(k.0), .None => .None }
         hits.push(RankedHit {
             path, kind, score: cand.score, z, cosine, keyword_rank: krank,
-            segment: seg_kind, loc, loc_end, excerpt: mut_excerpt, segment_id: seg_id,
+            segment: seg_kind, loc, loc_end, excerpt: mut_excerpt, segment_id: seg_final, focus,
         })
     }
     hits

@@ -1,0 +1,94 @@
+/// Loader for the multimodal projector GGUF (gemma4v vision tower). Reuses the generic GGUF
+/// primitives from embed_gguf.blood and keeps the tensor table in a Gguf skeleton.
+namespace digup
+
+pub struct Mmproj {
+    pub g: Gguf,
+    pub patch_size: u64,
+    pub n_merge: u64,
+    pub n_layer: u64,
+    pub n_embd: u64,
+    pub n_ff: u64,
+    pub n_head: u64,
+    pub proj_dim: u64,
+    pub eps: f32,
+    pub rope_theta: f32,
+    pub n_pos: u64,
+}
+
+pub fn load_mmproj(path: str) -> Mmproj needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let b: [u8] = bytes
+    if b.len < 24u64 { fail std.Malformed { at: 0 } }
+    if le_u32(b, 0) != 0x46554747u32 { fail std.Malformed { at: 0 } }
+    let nt = le_u64(b, 8)
+    let nkv = le_u64(b, 16)
+    let mut_at: u64 = 24
+    let align: u64 = 32
+    let patch: u64 = 16
+    let merge: u64 = 3
+    let layers: u64 = 0
+    let embd: u64 = 0
+    let ff: u64 = 0
+    let heads: u64 = 0
+    let proj: u64 = 512
+    let eps: f32 = 1e-6
+    let theta: f32 = 100.0
+    let arch: str = ""
+    let ptype: str = ""
+    let kv: u64 = 0
+    while kv < nkv {
+        let key = read_str(b, mut mut_at)?
+        let ty = le_u32(b, mut_at)
+        mut_at += 4
+        if key == "general.alignment" { align = le_u32(b, mut_at).to_u64(); mut_at += 4 }
+        else if key == "general.architecture" { arch = read_str(b, mut mut_at)? }
+        else if key == "clip.vision.patch_size" { patch = le_u32(b, mut_at).to_u64(); mut_at += 4 }
+        else if key == "clip.vision.block_count" { layers = le_u32(b, mut_at).to_u64(); mut_at += 4 }
+        else if key == "clip.vision.embedding_length" { embd = le_u32(b, mut_at).to_u64(); mut_at += 4 }
+        else if key == "clip.vision.feed_forward_length" { ff = le_u32(b, mut_at).to_u64(); mut_at += 4 }
+        else if key == "clip.vision.attention.head_count" { heads = le_u32(b, mut_at).to_u64(); mut_at += 4 }
+        else if key == "clip.vision.projection_dim" { proj = le_u32(b, mut_at).to_u64(); mut_at += 4 }
+        else if key == "clip.vision.attention.layer_norm_epsilon" { eps = le_f32(b, mut_at); mut_at += 4 }
+        else if key == "clip.vision.projector_type" { ptype = read_str(b, mut mut_at)? }
+        else { mut_at = skip_value(b, ty, mut mut_at) }
+        kv += 1
+    }
+    if arch != "clip" || ptype != "gemma4v" { fail std.Malformed { at: 0 } }
+    let tensors: Vec<str> = []
+    let metas: Vec<TensorMeta> = []
+    let ti: u64 = 0
+    while ti < nt {
+        let name = read_str(b, mut mut_at)?
+        let nd = le_u32(b, mut_at)
+        mut_at += 4
+        let d0: u64 = 0
+        let d1: u64 = 0
+        let k: u32 = 0
+        while k < nd {
+            let d = le_u64(b, mut_at)
+            mut_at += 8
+            if k == 0u32 { d0 = d } else if k == 1u32 { d1 = d }
+            k += 1
+        }
+        let ty = le_u32(b, mut_at)
+        mut_at += 4
+        let off = le_u64(b, mut_at)
+        mut_at += 8
+        tensors.push(name)
+        metas.push(TensorMeta { d0, d1, ty, offset: off })
+        ti += 1
+    }
+    let data_start = align_up(mut_at, align)
+    let g = Gguf {
+        bytes, data_start, tensors, metas,
+        n_layer: 0, n_embd: 0, n_ff: 0, n_head: 0, n_kv_heads: [], swa_pattern: [],
+        n_swa: 0, n_rot: 0, n_rot_swa: 0, head_k: 0, head_k_swa: 0, n_embd_out: 0, n_embd_per_layer: 0,
+        eps, rope_base: 0.0, rope_base_swa: 0.0, vocab_size: 0, bos_id: 0, eos_id: 0,
+        add_bos: false, add_eos: false,
+        token_to_id: Map.new<str, u32>(), merges: Map.new<str, u32>(),
+        byte_ids: [NO_BYTE; 256],
+    }
+    let pos_meta = tensor_meta(g, "v.position_embd.weight")
+    Mmproj { g, patch_size: patch, n_merge: merge, n_layer: layers, n_embd: embd, n_ff: ff, n_head: heads, proj_dim: proj, eps, rope_theta: theta, n_pos: pos_meta.d1 }
+}

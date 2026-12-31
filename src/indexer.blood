@@ -12,13 +12,25 @@ pub struct IndexStats {
     pub embedded: u64 = 0,
 }
 
-pub fn index_roots(mut db: bsqlite.Database, roots: [str], options: IndexOptions, home: str, model_path: str) -> IndexStats needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error, std.sys.IoError, std.Malformed } {
+priv fn embed_audio_window(m: Gguf, cm: WeightCache, mp: Mmproj, mpc: WeightCache, samples: [f32], st: u64, cnt: u64) -> Result<Vec<f32>, str> needs { std.tasks.Tasks } {
+    let ae = match audio_embed(mp, mpc, samples[st..(st + cnt)]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let beg = match m.token_to_id.lookup_str("<|audio>") { .Some(id) => id, .None => 256000u32 }
+    let end = match m.token_to_id.lookup_str("<audio|>") { .Some(id) => id, .None => 258883u32 }
+    .Ok(embed_soft_rows(m, cm, ae.rows.view_of(), ae.n_tokens, beg, end))
+}
+
+pub fn index_roots(mut db: bsqlite.Database, roots: [str], options: IndexOptions, home: str, model_path: str, mmproj_path: str) -> IndexStats needs { std.sys.Fs, std.tasks.Tasks, MacMedia, std.sys.Process } fails { bsqlite.Error, std.sys.IoError, std.Malformed } {
     let stats = IndexStats {}
     let report = crawl(roots, options, home)
     stats.scanned = report.candidates.len()
     // Load the text embedder when a model path is given; otherwise text-only indexing.
     let mut_model: Option<Gguf> = .None
     let mut_cache: Option<WeightCache> = .None
+    let mut_mp: Option<Mmproj> = .None
+    let mut_vis_cache: Option<WeightCache> = .None
+    let mut_aud_cache: Option<WeightCache> = .None
+    let vis_ready = false
+    let aud_ready = false
     let mut_vector_source = "blood-text-only v0"
     if model_path.len > 0 {
         mut_vector_source = "blood-embeddinggemma-2-q8_0-text-v1"
@@ -36,14 +48,502 @@ pub fn index_roots(mut db: bsqlite.Database, roots: [str], options: IndexOptions
         set_meta(mut db, "vector_source", mut_vector_source)?
     }
     for c in report.candidates {
-        let textable = options.code || c.kind == .Doc
+        if options.code {
+            match read_code(c.path, options, home) {
+                .Err(why) => {
+                    let fid = upsert_file(mut db, c, "skipped", .Some(why))?
+                    let _ = clear_segments(mut db, fid)?
+                    stats.skipped += 1
+                },
+                .Ok(cf) => {
+                    let fid = upsert_file(mut db, c, "done", .None)?
+                    let _ = clear_segments(mut db, fid)?
+                    let name_body = normalized(cf.title)
+                    let _ = insert_segment(mut db, fid, .Name, .None, .None, .None, .Some(cf.title.clone()), name_body, name_body, [])?
+                    for p in cf.pieces.view_of() {
+                        let body = normalized(p.text)
+                        let ex = code_summary(p.text)
+                        let mut_blob: Vec<u8> = []
+                        let mut_modality: Modality = .None
+                        if mut_model is .Some(m) {
+                            if mut_cache is .Some(cm) {
+                                if has_words(p.text) {
+                                    let v = embed_text(m, cm, document_prompt(.Some(cf.title.clone()), p.text))
+                                    mut_blob = encode_vec_f16(v)
+                                    mut_modality = .Text
+                                    stats.embedded += 1
+                                }
+                            }
+                        }
+                        let _ = insert_segment(mut db, fid, .Lines, mut_modality, .Some(p.first.to_f64()), .Some(p.last.to_f64()), .Some(ex), name_body, body, mut_blob.view_of())?
+                        stats.chunks += 1
+                    }
+                    stats.indexed += 1
+                },
+            }
+            continue
+        }
+        if c.kind == .Image || c.kind == .Screenshot {
+            if mut_model is .None || mmproj_path.len == 0 {
+                let fid = upsert_file(mut db, c, "pending", .Some("image embedder not configured"))?
+                let _ = clear_segments(mut db, fid)?
+                stats.pending += 1
+                continue
+            }
+            let ext = extension_of(c.path)
+            let img_ok = ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "jpe" || ext == "jfif"
+                || ext == "gif" || ext == "webp" || ext == "bmp" || ext == "tif" || ext == "tiff"
+                || ext == "qoi" || ext == "ppm" || ext == "pgm" || ext == "pbm" || ext == "pnm" || ext == "tga"
+                || ext == "heic" || ext == "heif" || ext == "avif" || ext == "jp2"
+                || ext == "cr2" || ext == "nef" || ext == "arw" || ext == "dng" || ext == "raf" || ext == "orf" || ext == "rw2"
+                || ext == "svg" || ext == "ico" || ext == "jxl"
+            if !img_ok {
+                let fid = upsert_file(mut db, c, "pending", .Some("image decoder not yet ported"))?
+                let _ = clear_segments(mut db, fid)?
+                stats.pending += 1
+                continue
+            }
+            if mut_mp is .None {
+                let loaded_mp = load_mmproj(mmproj_path)?
+                mut_mp = .Some(loaded_mp)
+            }
+            if !vis_ready {
+                if mut_mp is .Some(mpl) {
+                    let built_mp = build_vision_cache(mpl.g)
+                    mut_vis_cache = .Some(built_mp)
+                    vis_ready = true
+                }
+            }
+            let shot = c.kind == .Screenshot
+            let max_pixel = if shot { 1536u64 } else { 1024u64 }
+            let budget = if shot { options.screenshot_budget } else { options.photo_budget }
+            let raw = std.sys.Fs.read(c.path)?
+            let io_only = ext == "heic" || ext == "heif" || ext == "avif" || ext == "jp2" || ext == "jxl"
+                || ext == "cr2" || ext == "nef" || ext == "arw" || ext == "dng" || ext == "raf" || ext == "orf" || ext == "rw2"
+            let prepared = if ext == "svg" {
+                prepare_svg(raw.view_of(), max_pixel, options.min_image_side)
+            } else if io_only {
+                prepare_image_io(raw.view_of(), max_pixel, options.min_image_side)
+            } else {
+                prepare_image(raw.view_of(), max_pixel, options.min_image_side)
+            }
+            match prepared {
+                .Err(why) => {
+                    let fid = upsert_file(mut db, c, "skipped", .Some(why))?
+                    let _ = clear_segments(mut db, fid)?
+                    stats.skipped += 1
+                },
+                .Ok(img) => {
+                    let mut_blob2: Vec<u8> = []
+                    let mut_failed = ""
+                    let mut_ok = false
+                    if mut_model is .Some(m) {
+                        if mut_cache is .Some(cm) {
+                            if mut_mp is .Some(mp) {
+                                if mut_vis_cache is .Some(mpc) {
+                                    match embed_image_rgb(m, cm, mp, mpc, img, budget) {
+                                        .Err(why) => { mut_failed = why.clone() },
+                                        .Ok(v) => {
+                                            mut_blob2 = encode_vec_f16(v)
+                                            mut_ok = true
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if mut_ok {
+                        let fid = upsert_file(mut db, c, "done", .None)?
+                        let _ = clear_segments(mut db, fid)?
+                        let name = base_name(c.path)
+                        let name_body = normalized(name)
+                        let _ = insert_segment(mut db, fid, .Name, .None, .None, .None, .Some(name), name_body, name_body, [])?
+                        let _ = insert_segment(mut db, fid, .Image, .Image, .None, .None, .None, "", "", mut_blob2.view_of())?
+                        stats.embedded += 1
+                        stats.chunks += 1
+                        if shot {
+                            let ocr = ocr_text(raw.view_of())
+                            if ocr.trim().len > 0u64 {
+                                let _ = insert_segment(mut db, fid, .Ocr, .Text, .None, .None, .Some(excerpt(ocr)), name_body, normalized(ocr), [])?
+                                stats.chunks += 1
+                            }
+                        }
+                        stats.indexed += 1
+                    } else {
+                        let why: Option<str> = if mut_failed.len > 0 { .Some(mut_failed.clone()) } else { .Some("image embedder not configured") }
+                        let fid = upsert_file(mut db, c, "skipped", why)?
+                        let _ = clear_segments(mut db, fid)?
+                        stats.skipped += 1
+                    }
+                },
+            }
+            continue
+        }
+        if c.kind == .Audio {
+            if mut_model is .None || mmproj_path.len == 0 {
+                let fid = upsert_file(mut db, c, "pending", .Some("audio embedder not configured"))?
+                let _ = clear_segments(mut db, fid)?
+                stats.pending += 1
+                continue
+            }
+            let aext = extension_of(c.path)
+            let audio_ok = aext == "wav" || aext == "wave" || aext == "flac" || aext == "mp3" || aext == "m4a" || aext == "m4b"
+                || aext == "aac" || aext == "aiff" || aext == "aif" || aext == "caf" || aext == "ogg" || aext == "oga"
+                || aext == "opus" || aext == "wma" || aext == "amr" || aext == "mka"
+            if !audio_ok {
+                let fid = upsert_file(mut db, c, "pending", .Some("audio decoder not yet ported"))?
+                let _ = clear_segments(mut db, fid)?
+                stats.pending += 1
+                continue
+            }
+            if mut_mp is .None {
+                let loaded_mp = load_mmproj(mmproj_path)?
+                mut_mp = .Some(loaded_mp)
+            }
+            if !aud_ready {
+                if mut_mp is .Some(mpl) {
+                    let built_mp = build_audio_cache(mpl.g)
+                    mut_aud_cache = .Some(built_mp)
+                    aud_ready = true
+                }
+            }
+            let raw = std.sys.Fs.read(c.path)?
+            let samples = match decode_audio_mac(c.path, raw.view_of()) {
+                .Ok(v) => v,
+                .Err(why) => {
+                    let fid = upsert_file(mut db, c, "skipped", .Some(why))?
+                    let _ = clear_segments(mut db, fid)?
+                    stats.skipped += 1
+                    continue
+                },
+            }
+            let rate = 16000.0f64
+            let window_samples = (options.audio_window * rate).to_u64()
+            let hop_samples = (options.audio_hop * rate).to_u64()
+            let min_samples = 32000u64
+            let starts: Vec<u64> = []
+            let counts: Vec<u64> = []
+            let n = samples.len()
+            if n < window_samples {
+                if n >= min_samples {
+                    starts.push(0u64)
+                    counts.push(n)
+                }
+            } else {
+                let offset: u64 = 0u64
+                while offset + window_samples <= n {
+                    starts.push(offset)
+                    counts.push(window_samples)
+                    offset += hop_samples
+                }
+                let covered = window_samples - hop_samples
+                let rem = if n > offset { n - offset } else { 0u64 }
+                if rem > covered && rem - covered >= min_samples {
+                    starts.push(offset)
+                    counts.push(rem)
+                }
+            }
+            let kept: Vec<u64> = []
+            let si: u64 = 0
+            while si < starts.len() {
+                let st = starts[si]
+                let cnt = counts[si]
+                let ss: f64 = 0.0f64
+                let q: u64 = 0
+                while q < cnt {
+                    let v = samples[st + q].to_f64()
+                    ss += v * v
+                    q += 1u64
+                }
+                if std.f64.sqrt(ss / cnt.to_f64()) > 0.003f64 { kept.push(si) }
+                si += 1u64
+            }
+            if starts.len() == 0 || kept.len() == 0 {
+                let fid = upsert_file(mut db, c, "skipped", .Some("silent or too short"))?
+                let _ = clear_segments(mut db, fid)?
+                stats.skipped += 1
+                continue
+            }
+            let fid = upsert_file(mut db, c, "done", .None)?
+            let _ = clear_segments(mut db, fid)?
+            let ok_windows: u64 = 0
+            let last_err = ""
+            let alls: [f32] = samples.view_of()
+            for ki in kept.view_of() {
+                let st = starts[ki]
+                let cnt = counts[ki]
+                if mut_model is .Some(m) {
+                    if mut_cache is .Some(cm) {
+                        if mut_aud_cache is .Some(mpc) {
+                            if mut_mp is .Some(mp) {
+                                match audio_embed(mp, mpc, alls[st..(st + cnt)]) {
+                                    .Err(why) => { last_err = why.clone() },
+                                    .Ok(ae) => {
+                                        let beg = match m.token_to_id.lookup_str("<|audio>") { .Some(id) => id, .None => 256000u32 }
+                                        let end = match m.token_to_id.lookup_str("<audio|>") { .Some(id) => id, .None => 258883u32 }
+                                        let v = embed_soft_rows(m, cm, ae.rows.view_of(), ae.n_tokens, beg, end)
+                                        let blob = encode_vec_f16(v)
+                                        let loc0 = st.to_f64() / rate
+                                        let loc1 = (st + cnt).to_f64() / rate
+                                        let _ = insert_segment(mut db, fid, .Audio, .Audio, .Some(loc0), .Some(loc1), .None, "", "", blob.view_of())?
+                                        stats.embedded += 1
+                                        stats.chunks += 1
+                                        ok_windows += 1
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if ok_windows > 0 {
+                let name = base_name(c.path)
+                let name_body = normalized(name)
+                let _ = insert_segment(mut db, fid, .Name, .None, .None, .None, .Some(name), name_body, name_body, [])?
+                stats.indexed += 1
+            } else {
+                let why: Option<str> = if last_err.len > 0 { .Some(last_err.clone()) } else { .Some("audio embedder not configured") }
+                let _ = clear_segments(mut db, fid)?
+                let _ = upsert_file(mut db, c, "skipped", why)?
+                stats.skipped += 1
+            }
+            continue
+        }
+        if c.kind == .Video {
+            if mut_model is .None || mmproj_path.len == 0 {
+                let fid = upsert_file(mut db, c, "pending", .Some("multimodal embedder not configured"))?
+                let _ = clear_segments(mut db, fid)?
+                stats.pending += 1
+                continue
+            }
+            if mut_mp is .None {
+                let loaded_mp = load_mmproj(mmproj_path)?
+                mut_mp = .Some(loaded_mp)
+            }
+            if !vis_ready {
+                if mut_mp is .Some(mpl) {
+                    let built_mp = build_vision_cache(mpl.g)
+                    mut_vis_cache = .Some(built_mp)
+                    vis_ready = true
+                }
+            }
+            if !aud_ready {
+                if mut_mp is .Some(mpl) {
+                    let built_mp = build_audio_cache(mpl.g)
+                    mut_aud_cache = .Some(built_mp)
+                    aud_ready = true
+                }
+            }
+            let frames = match ffmpeg_video_frames(c.path, options.frame_interval, 1200u64) {
+                .Ok(v) => v,
+                .Err(why) => {
+                    let fid = upsert_file(mut db, c, "skipped", .Some(why))?
+                    let _ = clear_segments(mut db, fid)?
+                    stats.skipped += 1
+                    continue
+                },
+            }
+            let fid = upsert_file(mut db, c, "done", .None)?
+            let _ = clear_segments(mut db, fid)?
+            let ok_frames: u64 = 0u64
+            let ok_sounds: u64 = 0u64
+            if mut_model is .Some(m) {
+                if mut_cache is .Some(cm) {
+                    if mut_mp is .Some(mp) {
+                        if mut_vis_cache is .Some(mpc) {
+                            for fr in frames {
+                                match embed_image_rgb(m, cm, mp, mpc, fr.img, options.frame_budget) {
+                                    .Err(_) => {},
+                                    .Ok(v) => {
+                                        let blob = encode_vec_f16(v)
+                                        let _ = insert_segment(mut db, fid, .Frame, .Image, .Some(fr.start), .Some(fr.end), .None, "", "", blob.view_of())?
+                                        stats.embedded += 1
+                                        stats.chunks += 1
+                                        ok_frames += 1
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match ffmpeg_audio(c.path) {
+                .Err(_) => {},
+                .Ok(samples) => {
+                    let rate = 16000.0f64
+                    let window_samples = (options.audio_window * rate).to_u64()
+                    let hop_samples = (options.audio_hop * rate).to_u64()
+                    let min_samples = 32000u64
+                    let n = samples.len()
+                    let starts2: Vec<u64> = []
+                    let counts2: Vec<u64> = []
+                    if n < window_samples {
+                        if n >= min_samples {
+                            starts2.push(0u64)
+                            counts2.push(n)
+                        }
+                    } else {
+                        let offset: u64 = 0u64
+                        while offset + window_samples <= n {
+                            starts2.push(offset)
+                            counts2.push(window_samples)
+                            offset += hop_samples
+                        }
+                        let covered = window_samples - hop_samples
+                        let rem = if n > offset { n - offset } else { 0u64 }
+                        if rem > covered && rem - covered >= min_samples {
+                            starts2.push(offset)
+                            counts2.push(rem)
+                        }
+                    }
+                    if starts2.len() > 0u64 {
+                        if mut_model is .Some(m2) {
+                            if mut_cache is .Some(cm2) {
+                                if mut_mp is .Some(mp2) {
+                                    if mut_aud_cache is .Some(mpc2) {
+                                        let alls2: [f32] = samples.view_of()
+                                        let wi: u64 = 0u64
+                                        while wi < starts2.len() {
+                                            let st = starts2[wi]
+                                            let cnt = counts2[wi]
+                                            match embed_audio_window(m2, cm2, mp2, mpc2, alls2, st, cnt) {
+                                                .Err(_) => {},
+                                                .Ok(v) => {
+                                                    let blob = encode_vec_f16(v)
+                                                    let loc0 = st.to_f64() / rate
+                                                    let loc1 = (st + cnt).to_f64() / rate
+                                                    let _ = insert_segment(mut db, fid, .Audio, .Audio, .Some(loc0), .Some(loc1), .None, "", "", blob.view_of())?
+                                                    stats.embedded += 1
+                                                    stats.chunks += 1
+                                                    ok_sounds += 1
+                                                },
+                                            }
+                                            wi += 1u64
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+            if ok_frames + ok_sounds == 0u64 {
+                let _ = clear_segments(mut db, fid)?
+                let _ = upsert_file(mut db, c, "skipped", .Some("no frames or sound"))?
+                stats.skipped += 1
+            } else {
+                let name = base_name(c.path)
+                let name_body = normalized(name)
+                let _ = insert_segment(mut db, fid, .Name, .None, .None, .None, .Some(name), name_body, name_body, [])?
+                stats.indexed += 1
+            }
+            continue
+        }
+        let pdf_scanned = false
+        let pdf_raw: Vec<u8> = []
+        let pdf_pages_n: u64 = 0u64
+        if c.kind == .Pdf {
+            let raw = std.sys.Fs.read(c.path)?
+            let mut_text = ""
+            let text_ok = false
+            match pdf_text(raw.view_of()) {
+                .Ok(t) => {
+                    mut_text = t
+                    text_ok = true
+                },
+                .Err(_) => {},
+            }
+            let pages = pdf_page_count(raw.view_of())
+            if pages > 0u64 && (mut_text.len / pages) < options.min_page_text {
+                pdf_scanned = true
+                pdf_raw = raw
+                pdf_pages_n = pages
+            } else if !text_ok || pages == 0u64 {
+                let fid = upsert_file(mut db, c, "skipped", .Some("unreadable PDF"))?
+                let _ = clear_segments(mut db, fid)?
+                stats.skipped += 1
+                continue
+            }
+        }
+        if pdf_scanned {
+            if mut_model is .None || mmproj_path.len == 0 {
+                let fid = upsert_file(mut db, c, "pending", .Some("image embedder not configured"))?
+                let _ = clear_segments(mut db, fid)?
+                stats.pending += 1
+                continue
+            }
+            if mut_mp is .None {
+                let loaded_mp = load_mmproj(mmproj_path)?
+                mut_mp = .Some(loaded_mp)
+            }
+            if !vis_ready {
+                if mut_mp is .Some(mpl) {
+                    let built_mp = build_vision_cache(mpl.g)
+                    mut_vis_cache = .Some(built_mp)
+                    vis_ready = true
+                }
+            }
+            let fid = upsert_file(mut db, c, "done", .None)?
+            let _ = clear_segments(mut db, fid)?
+            let name = base_name(c.path)
+            let name_body = normalized(name)
+            let _ = insert_segment(mut db, fid, .Name, .None, .None, .None, .Some(name), name_body, name_body, [])?
+            let max_pages = if pdf_pages_n < options.max_pages { pdf_pages_n } else { options.max_pages }
+            let ok_pages: u64 = 0u64
+            let pi: u64 = 0u64
+            while pi < max_pages {
+                match pdf_render_page(pdf_raw.view_of(), pi, 1400u64) {
+                    .Err(_) => {},
+                    .Ok(img) => {
+                        let ocr = ocr_rgb_bytes(img.rgb.view_of(), img.w, img.h)
+                        let mut_blob4: Vec<u8> = []
+                        let mut_ok4 = false
+                        if mut_model is .Some(m) {
+                            if mut_cache is .Some(cm) {
+                                if mut_mp is .Some(mp) {
+                                    if mut_vis_cache is .Some(mpc) {
+                                        match embed_image_rgb(m, cm, mp, mpc, img, options.page_budget) {
+                                            .Err(_) => {},
+                                            .Ok(v) => {
+                                                mut_blob4 = encode_vec_f16(v)
+                                                mut_ok4 = true
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if mut_ok4 {
+                            let _ = insert_segment(mut db, fid, .PageImage, .Image, .Some((pi + 1u64).to_f64()), .None, .None, "", "", mut_blob4.view_of())?
+                            stats.embedded += 1
+                            stats.chunks += 1
+                            ok_pages += 1
+                        }
+                        if ocr.trim().len > 0u64 {
+                            let _ = insert_segment(mut db, fid, .Ocr, .Text, .Some((pi + 1u64).to_f64()), .None, .Some(excerpt(ocr)), "", normalized(ocr), [])?
+                            stats.chunks += 1
+                        }
+                    },
+                }
+                pi += 1u64
+            }
+            if ok_pages == 0u64 {
+                let _ = clear_segments(mut db, fid)?
+                let _ = upsert_file(mut db, c, "skipped", .Some("no pages rendered"))?
+                stats.skipped += 1
+            } else {
+                stats.indexed += 1
+            }
+            continue
+        }
+        let textable = c.kind == .Doc || c.kind == .Pdf
         if !textable {
             let fid = upsert_file(mut db, c, "pending", .Some("extractor not yet ported"))?
             let _ = clear_segments(mut db, fid)?
             stats.pending += 1
             continue
         }
-        match extract_text(c.path, options.code) {
+        match extract_text(c.path, false) {
             .Err(why) => {
                 let fid = upsert_file(mut db, c, "skipped", .Some(why))?
                 let _ = clear_segments(mut db, fid)?
@@ -57,7 +557,7 @@ pub fn index_roots(mut db: bsqlite.Database, roots: [str], options: IndexOptions
                 let _ = insert_segment(mut db, fid, .Name, .None, .None, .None, .Some(name), name_body, name_body, [])?
                 let size = if options.code { options.code_stretch } else { 1800 }
                 let parts = chunks(text, size, 200, options.max_chunks)
-                let seg_kind: SegmentKind = if options.code { SegmentKind.Lines } else { SegmentKind.Chunk }
+                let seg_kind: SegmentKind = if c.kind == .Pdf { SegmentKind.Page } else if options.code { SegmentKind.Lines } else { SegmentKind.Chunk }
                 let title = stem_of(c.path)
                 for part in parts {
                     let body = normalized(part)

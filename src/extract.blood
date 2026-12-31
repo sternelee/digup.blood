@@ -26,7 +26,25 @@ pub fn extract_text(path: str, code: bool) -> Result<str, str> needs { std.sys.F
         let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("unreadable") }
         return office_text(bytes, ext)
     }
+    if ext == "pdf" {
+        let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("unreadable") }
+        return pdf_text(bytes.view_of())
+    }
     .Err("extractor not yet ported")
+}
+
+/// Extracts raw text from a PDF with the pure-Blood pdf package (FlateDecode streams and
+/// single-byte fonts; encrypted documents and Type0/ToUnicode fonts fail as unsupported).
+pub fn pdf_text(bytes: [u8]) -> Result<str, str> {
+    try {
+        let doc = pdf.parse_doc(bytes)?
+        let pages = pdf.collect_pages(bytes, mut doc)?
+        let out = std.bytes.Bytes.new()
+        pdf.extract_all_text(bytes, mut doc, pages.view_of(), mut out)?
+        .Ok(std.bytes.Bytes.into_str_lossy(move out))
+    } catch {
+        _ => .Err("unreadable PDF")
+    }
 }
 
 priv fn read_plain(path: str) -> Result<str, str> needs { std.sys.Fs } {

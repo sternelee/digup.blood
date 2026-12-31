@@ -1,0 +1,81 @@
+/// Tests for the GUI preview helpers: RGBA conversion, aspect fitting and rendering a PNG file
+/// through `render_preview`.
+namespace digup
+
+priv fn pt_be32(mut dst: Vec<u8>, v: u32) {
+    dst.push(((v >> 24) & 255u32).to_u8())
+    dst.push(((v >> 16) & 255u32).to_u8())
+    dst.push(((v >> 8) & 255u32).to_u8())
+    dst.push((v & 255u32).to_u8())
+}
+
+priv fn pt_chunk(mut dst: Vec<u8>, tag: [u8; 4], data: [u8]) {
+    pt_be32(mut dst, data.len.to_u32())
+    let i: u64 = 0
+    while i < 4u64 {
+        dst.push(tag[i])
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < data.len {
+        dst.push(data[j])
+        j += 1u64
+    }
+    pt_be32(mut dst, 0u32)
+}
+
+/// Solid red 2x2 RGB PNG.
+priv fn red_png() -> Vec<u8> {
+    let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let ihdr: Vec<u8> = []
+    pt_be32(mut ihdr, 2u32)
+    pt_be32(mut ihdr, 2u32)
+    ihdr.push(8u8)
+    ihdr.push(2u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    pt_chunk(mut png, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+    let raw: [u8; 14] = [0u8, 255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 0u8, 0u8]
+    let z = std.compress.deflate.deflate_zlib(raw)
+    pt_chunk(mut png, [73u8, 68u8, 65u8, 84u8], z.view_of())
+    pt_chunk(mut png, [73u8, 69u8, 78u8, 68u8], [])
+    png
+}
+
+test "fit_preview keeps aspect inside the preview box" {
+    let (w, h) = fit_preview(800u64, 400u64, 360.0, 240.0)
+    assert w == 360.0 && h == 180.0
+    let (w2, h2) = fit_preview(100u64, 400u64, 360.0, 240.0)
+    assert (w2 - 60.0f32).abs() < 0.001f32 && (h2 - 240.0f32).abs() < 0.001f32
+    let (w3, h3) = fit_preview(0u64, 10u64, 100.0, 100.0)
+    assert w3 == 0.0 && h3 == 0.0
+}
+
+test "render_preview decodes a PNG file into RGBA8" {
+    provide { std.sys.SystemFs, MacMedia, std.sys.SystemProcess } {
+        let path = "/tmp/digup-preview-${std.perf.thread_id()}.png"
+        std.sys.Fs.write(path, red_png())?
+        defer { try { std.sys.Fs.remove(path)? } catch { _ => () } }
+        match render_preview(FileKind.Image, path, .None, 384u64) {
+            .Ok(p) => {
+                assert p.w == 2u64 && p.h == 2u64
+                assert p.rgba.len() == 16u64
+                assert p.rgba[0] == 255u8 && p.rgba[1] == 0u8 && p.rgba[2] == 0u8 && p.rgba[3] == 255u8
+            },
+            .Err(e) => {
+                let _ = dbg("render_preview error: ${e}")
+                assert false
+            }
+        }
+    }
+}
+
+test "render_preview reports no preview for text documents" {
+    provide { std.sys.SystemFs, MacMedia, std.sys.SystemProcess } {
+        match render_preview(FileKind.Doc, "/tmp/notes.md", .None, 128u64) {
+            .Ok(_) => { assert false },
+            .Err(e) => { assert e == "no preview" },
+        }
+    }
+}

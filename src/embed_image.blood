@@ -1,0 +1,643 @@
+/// Image path for EmbeddingGemma 2: PNG decoding, Pillow-compatible bicubic resizing (ported
+/// from DigUp ImageSizing.swift), the gemma4v vision tower and the mixed text+image sequence.
+namespace digup
+
+pub struct ImageRgb { pub w: u64, pub h: u64, pub rgb: Vec<u8> }
+pub struct ImageEmbed { pub rows: Vec<f32>, pub n_tokens: u64 }
+
+priv fn be_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1u64].to_u32() << 16) | (b[at + 2u64].to_u32() << 8) | b[at + 3u64].to_u32()
+}
+
+priv fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p = a + b - c
+    let pa = if p > a { p - a } else { a - p }
+    let pb = if p > b { p - b } else { b - p }
+    let pc = if p > c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Decodes an 8-bit non-interlaced RGB/RGBA PNG into packed RGB8.
+pub fn png_decode_rgb(bytes: [u8]) -> Result<ImageRgb, str> {
+    let n = bytes.len
+    if n < 33u64 { return .Err("not a PNG") }
+    if bytes[0] != 137u8 || bytes[1] != 80u8 || bytes[2] != 78u8 || bytes[3] != 71u8 { return .Err("not a PNG") }
+    let w: u64 = 0u64
+    let h: u64 = 0u64
+    let colortype: u8 = 0u8
+    let idat: Vec<u8> = []
+    let pos: u64 = 8u64
+    let seen = false
+    while pos + 12u64 <= n {
+        let len = be_u32(bytes, pos).to_u64()
+        let ct0 = bytes[pos + 4u64]
+        let ct1 = bytes[pos + 5u64]
+        let ct2 = bytes[pos + 6u64]
+        let ct3 = bytes[pos + 7u64]
+        let ds = pos + 8u64
+        if len > n || ds + len + 4u64 > n { return .Err("truncated PNG") }
+        if ct0 == 73u8 && ct1 == 72u8 && ct2 == 68u8 && ct3 == 82u8 {
+            if len < 13u64 { return .Err("bad IHDR") }
+            w = be_u32(bytes, ds).to_u64()
+            h = be_u32(bytes, ds + 4u64).to_u64()
+            let bitdepth = bytes[ds + 8u64]
+            colortype = bytes[ds + 9u64]
+            let interlace = bytes[ds + 12u64]
+            if bitdepth != 8u8 || interlace != 0u8 { return .Err("unsupported PNG format") }
+            seen = true
+        } else if ct0 == 73u8 && ct1 == 68u8 && ct2 == 65u8 && ct3 == 84u8 {
+            let k: u64 = 0
+            while k < len { idat.push(bytes[ds + k]); k += 1 }
+        } else if ct0 == 73u8 && ct1 == 69u8 && ct2 == 78u8 && ct3 == 68u8 {
+            break
+        }
+        pos = ds + len + 4u64
+    }
+    if !seen || w == 0u64 || h == 0u64 { return .Err("bad PNG header") }
+    let channels: u64 = if colortype == 2u8 { 3u64 } else if colortype == 6u8 { 4u64 } else { return .Err("unsupported PNG color type") }
+    let raw: Vec<u8> = try { std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default())? } catch { _ => return .Err("PNG inflate failed") }
+    let stride = w * channels
+    if raw.len() < h * (stride + 1u64) { return .Err("PNG data too short") }
+    let prev: buf<u8> = std.buf.filled(stride, 0u8)
+    let cur: buf<u8> = std.buf.filled(stride, 0u8)
+    let rgb: Vec<u8> = []
+    let y: u64 = 0
+    while y < h {
+        let row_base = y * (stride + 1u64)
+        let filt = raw[row_base]
+        let i: u64 = 0
+        while i < stride {
+            let rv = raw[row_base + 1u64 + i].to_i64()
+            let left: i64 = if i >= channels { cur.get(i - channels).to_i64() } else { 0i64 }
+            let up: i64 = prev.get(i).to_i64()
+            let ul: i64 = if i >= channels { prev.get(i - channels).to_i64() } else { 0i64 }
+            let pred: i64 = if filt == 0u8 { 0i64 }
+                else if filt == 1u8 { left }
+                else if filt == 2u8 { up }
+                else if filt == 3u8 { (left + up) / 2i64 }
+                else if filt == 4u8 { paeth(left, up, ul) }
+                else { 0i64 }
+            cur.set(i, ((rv + pred) & 255i64).to_u8())
+            i += 1u64
+        }
+        let x: u64 = 0
+        while x < w {
+            let b = x * channels
+            rgb.push(cur.get(b))
+            rgb.push(cur.get(b + 1u64))
+            rgb.push(cur.get(b + 2u64))
+            x += 1u64
+        }
+        let j: u64 = 0
+        while j < stride {
+            prev.set(j, cur.get(j))
+            j += 1u64
+        }
+        y += 1u64
+    }
+    .Ok(ImageRgb { w, h, rgb })
+}
+
+/// The reference's target size for a soft-token budget: fill the budget keeping aspect ratio,
+/// each side rounded down to a multiple of 48 px. Port of ImageSizing.targetSize.
+pub fn target_size(height: u64, width: u64, budget: u64) -> Option<(u64, u64)> {
+    if height == 0u64 || width == 0u64 { return .None }
+    let patch = 16u64
+    let pooling = 3u64
+    let max_patches = budget * pooling * pooling
+    let num = (max_patches * patch * patch).to_f64()
+    let den = (height * width).to_f64()
+    let factor = std.f64.pow(num / den, 0.5)
+    let side = pooling * patch
+    let th0 = (factor * height.to_f64() / side.to_f64()).to_i64()
+    let tw0 = (factor * width.to_f64() / side.to_f64()).to_i64()
+    let th1 = if th0 < 0i64 { 0u64 } else { th0.to_u64() }
+    let tw1 = if tw0 < 0i64 { 0u64 } else { tw0.to_u64() }
+    let mut_th = th1 * side
+    let mut_tw = tw1 * side
+    if mut_th == 0u64 && mut_tw == 0u64 { return .None }
+    let max_side = (max_patches / (pooling * pooling)) * side
+    if mut_th == 0u64 {
+        mut_th = side
+        let ws = (width.to_f64() / height.to_f64() * side.to_f64()).to_i64()
+        let wsu = if ws < 0i64 { 0u64 } else { ws.to_u64() }
+        mut_tw = if wsu < max_side { wsu } else { max_side }
+    } else if mut_tw == 0u64 {
+        mut_tw = side
+        let hs = (height.to_f64() / width.to_f64() * side.to_f64()).to_i64()
+        let hsu = if hs < 0i64 { 0u64 } else { hs.to_u64() }
+        mut_th = if hsu < max_side { hsu } else { max_side }
+    }
+    .Some((mut_th, mut_tw))
+}
+
+pub fn bicubic_filter(v: f64) -> f64 {
+    let x = if v < 0.0 { -v } else { v }
+    let a = -0.5f64
+    if x < 1.0 { return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0 }
+    if x < 2.0 { return (((x - 5.0) * x + 8.0) * x - 4.0) * a }
+    0.0
+}
+
+struct BicubicCoeffs { pub bounds: Vec<i64>, pub weights: Vec<i64>, pub size: u64 }
+
+pub fn bicubic_coefficients(in_size: u64, out_size: u64) -> BicubicCoeffs {
+    let scale = in_size.to_f64() / out_size.to_f64()
+    let filter_scale = if scale > 1.0 { scale } else { 1.0 }
+    let support = 2.0 * filter_scale
+    let ceil_s = { let ci = support.to_i64(); let cf = ci.to_f64(); if support > cf { ci + 1i64 } else { ci } }
+    let size = (ceil_s * 2i64 + 1i64).to_u64()
+    let bounds: Vec<i64> = Vec.with_capacity(out_size * 2u64)
+    let weights: Vec<i64> = Vec.with_capacity(out_size * size)
+    let b0: u64 = 0
+    while b0 < out_size * 2u64 { bounds.push(0i64); b0 += 1u64 }
+    let w0: u64 = 0
+    while w0 < out_size * size { weights.push(0i64); w0 += 1u64 }
+    let row: buf<f64> = std.buf.filled(size, 0.0f64)
+    let out: u64 = 0
+    while out < out_size {
+        let center = (out.to_f64() + 0.5) * scale
+        let f1 = (center - support + 0.5).to_i64()
+        let first = if f1 < 0i64 { 0i64 } else { f1 }
+        let e1 = (center + support + 0.5).to_i64()
+        let in_i = in_size.to_i64()
+        let e2 = if e1 > in_i { in_i } else { e1 }
+        let mut_count = e2 - first
+        if mut_count < 0i64 { mut_count = 0i64 }
+        let count = mut_count
+        let total: f64 = 0.0f64
+        let x: u64 = 0
+        while x < size {
+            if x.to_i64() < count {
+                let v = bicubic_filter(((x.to_i64() + first).to_f64() - center + 0.5) / filter_scale)
+                let val = v
+                row.set(x, val)
+                total += val
+            } else {
+                row.set(x, 0.0f64)
+            }
+            x += 1u64
+        }
+        let x2: u64 = 0
+        while x2 < size {
+            let rv = row.get(x2)
+            let weight = if x2.to_i64() < count && total != 0.0 { rv / total } else { rv }
+            let t = weight * 4194304.0 + (if weight < 0.0 { -0.5 } else { 0.5 })
+            weights[out * size + x2] = t.to_i64()
+            x2 += 1u64
+        }
+        bounds[out * 2u64] = first
+        bounds[out * 2u64 + 1u64] = count
+        out += 1u64
+    }
+    BicubicCoeffs { bounds, weights, size }
+}
+
+priv fn clip22(s: i64) -> u8 {
+    let v = s >> 22
+    if v < 0i64 { 0u8 } else if v > 255i64 { 255u8 } else { v.to_u8() }
+}
+
+priv fn bicubic_horizontal(src: [u8], in_width: u64, rows: u64, out_width: u64) -> Vec<u8> {
+    let c = bicubic_coefficients(in_width, out_width)
+    let out: Vec<u8> = Vec.with_capacity(rows * out_width * 3u64)
+    let y: u64 = 0
+    while y < rows {
+        let x: u64 = 0
+        while x < out_width {
+            let first = c.bounds[x * 2u64]
+            let count = c.bounds[x * 2u64 + 1u64]
+            let r: i64 = 2097152i64
+            let g: i64 = 2097152i64
+            let b: i64 = 2097152i64
+            let k: u64 = 0
+            while k.to_i64() < count {
+                let w = c.weights[x * c.size + k]
+                let idx = ((y.to_i64() * in_width.to_i64() + first + k.to_i64()) * 3i64).to_u64()
+                r += src[idx].to_i64() * w
+                g += src[idx + 1u64].to_i64() * w
+                b += src[idx + 2u64].to_i64() * w
+                k += 1u64
+            }
+            out.push(clip22(r))
+            out.push(clip22(g))
+            out.push(clip22(b))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn bicubic_vertical(src: [u8], in_height: u64, row_width: u64, out_height: u64) -> Vec<u8> {
+    let c = bicubic_coefficients(in_height, out_height)
+    let stride = row_width * 3u64
+    let out: Vec<u8> = Vec.with_capacity(stride * out_height)
+    let sums: buf<i64> = std.buf.filled(stride, 0i64)
+    let y: u64 = 0
+    while y < out_height {
+        let i: u64 = 0
+        while i < stride {
+            sums.set(i, 2097152i64)
+            i += 1u64
+        }
+        let first = c.bounds[y * 2u64]
+        let count = c.bounds[y * 2u64 + 1u64]
+        let k: u64 = 0
+        while k.to_i64() < count {
+            let w = c.weights[y * c.size + k]
+            let roff = ((first + k.to_i64()).to_u64()) * stride
+            let i2: u64 = 0
+            while i2 < stride {
+                sums.set(i2, sums.get(i2) + src[roff + i2].to_i64() * w)
+                i2 += 1u64
+            }
+            k += 1u64
+        }
+        let i3: u64 = 0
+        while i3 < stride {
+            out.push(clip22(sums.get(i3)))
+            i3 += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+/// Pillow's bicubic resampling of packed RGB, ported from ImageSizing.swift.
+pub fn resize_bicubic(src: [u8], width: u64, height: u64, to_w: u64, to_h: u64) -> Vec<u8> {
+    let sw = to_w != width
+    let sh = to_h != height
+    if sw && sh {
+        let pass = bicubic_horizontal(src, width, height, to_w)
+        return bicubic_vertical(pass.view_of(), height, to_w, to_h)
+    }
+    if sw { return bicubic_horizontal(src, width, height, to_w) }
+    if sh { return bicubic_vertical(src, height, width, to_h) }
+    src.to_vec()
+}
+
+/// gemma4v 2D RoPE: first 32 head dims rotated (NEOX, 16 pairs) with pos_x, last 32 with pos_y.
+priv fn apply_rope_2d(mut x: buf<f32>, n_patches: u64, n_cols: u64, n_head: u64, head_dim: u64, cos_tab: buf<f32>, sin_tab: buf<f32>) {
+    let p: u64 = 0
+    while p < n_patches {
+        let px = p % n_cols
+        let py = p / n_cols
+        let h: u64 = 0
+        while h < n_head {
+            let base = p * (n_head * head_dim) + h * head_dim
+            let i: u64 = 0
+            while i < 16u64 {
+                let c = cos_tab.get(px * 16u64 + i)
+                let s = sin_tab.get(px * 16u64 + i)
+                let x0 = x.get(base + i)
+                let x1 = x.get(base + i + 16u64)
+                x.set(base + i, x0 * c - x1 * s)
+                x.set(base + i + 16u64, x0 * s + x1 * c)
+                i += 1u64
+            }
+            let i2: u64 = 0
+            while i2 < 16u64 {
+                let c2 = cos_tab.get(py * 16u64 + i2)
+                let s2 = sin_tab.get(py * 16u64 + i2)
+                let b2 = base + 32u64
+                let y0 = x.get(b2 + i2)
+                let y1 = x.get(b2 + i2 + 16u64)
+                x.set(b2 + i2, y0 * c2 - y1 * s2)
+                x.set(b2 + i2 + 16u64, y0 * s2 + y1 * c2)
+                i2 += 1u64
+            }
+            h += 1u64
+        }
+        p += 1u64
+    }
+}
+
+/// Runs the gemma4v vision tower on resized packed RGB (W and H multiples of 48).
+/// Returns projected 512-d soft token rows (W/48 * H/48 of them).
+pub fn vision_embed(mp: Mmproj, cache: WeightCache, rgb: Vec<u8>, W: u64, H: u64) -> ImageEmbed needs { std.tasks.Tasks } {
+    let PS = 16u64
+    let n_cols = W / PS
+    let n_rows = H / PS
+    let N = n_cols * n_rows
+    let D = 768u64
+    let n_head = mp.n_head
+    let head_dim = D / n_head
+    let n_layer = mp.n_layer
+    let n_ff = mp.n_ff
+    // 1. Patchify + normalize: 2 * (p/255) - 1, layout [kw + 16*kh + 256*c].
+    let x: buf<f32> = std.buf.filled(N * D, 0.0f32)
+    let p: u64 = 0
+    while p < N {
+        let px = p % n_cols
+        let py = p / n_cols
+        let c: u64 = 0
+        while c < 3u64 {
+            let kh: u64 = 0
+            while kh < 16u64 {
+                let kw: u64 = 0
+                while kw < 16u64 {
+                    let iy = py * 16u64 + kh
+                    let ix = px * 16u64 + kw
+                    let pix = rgb[(iy * W + ix) * 3u64 + c]
+                    let val = pix.to_f32() / 255.0f32 * 2.0f32 - 1.0f32
+                    x.set(p * D + kw + 16u64 * kh + 256u64 * c, val)
+                    kw += 1u64
+                }
+                kh += 1u64
+            }
+            c += 1u64
+        }
+        p += 1u64
+    }
+    // 2. Patch embedding (F32 768x768 matrix in cache) + position embeddings.
+    let cur0: buf<f32> = std.buf.filled(N * D, 0.0f32)
+    linear_cached_par(cache, "v.patch_embd.weight", x, N, D, D, mut cur0)
+    let pos_off = tensor_offset(mp.g, "v.position_embd.weight")
+    let pb: [u8] = mp.g.bytes
+    let n_pos = mp.n_pos
+    let p2: u64 = 0
+    while p2 < N {
+        let px = p2 % n_cols
+        let py = p2 / n_cols
+        let xoff = pos_off + ((px * D) * 4u64)
+        let yoff = pos_off + (((n_pos + py) * D) * 4u64)
+        let j: u64 = 0
+        while j < D {
+            let v = cur0.get(p2 * D + j) + le_f32(pb, xoff + j * 4u64) + le_f32(pb, yoff + j * 4u64)
+            cur0.set(p2 * D + j, v)
+            j += 1u64
+        }
+        p2 += 1u64
+    }
+    // 3. 2D RoPE tables (n_dims=32, base 100).
+    let max_pos = if n_cols > n_rows { n_cols } else { n_rows }
+    let cos_tab: buf<f32> = std.buf.filled(max_pos * 16u64, 0.0f32)
+    let sin_tab: buf<f32> = std.buf.filled(max_pos * 16u64, 0.0f32)
+    let inv: buf<f32> = std.buf.filled(16u64, 0.0f32)
+    let ii: u64 = 0
+    while ii < 16u64 {
+        let e = -2.0f32 * ii.to_f32() / 32.0f32
+        inv.set(ii, std.f32.pow(mp.rope_theta, e))
+        ii += 1u64
+    }
+    let pos_i: u64 = 0
+    while pos_i < max_pos {
+        let i3: u64 = 0
+        while i3 < 16u64 {
+            let sc = std.f32.sin_cos(pos_i.to_f32() * inv.get(i3))
+            sin_tab.set(pos_i * 16u64 + i3, sc.0)
+            cos_tab.set(pos_i * 16u64 + i3, sc.1)
+            i3 += 1u64
+        }
+        pos_i += 1u64
+    }
+    // 4. ViT layers.
+    let cur: buf<f32> = std.buf.filled(N * D, 0.0f32)
+    let c0: u64 = 0
+    while c0 < N * D { cur.set(c0, cur0.get(c0)); c0 += 1u64 }
+    let il: u64 = 0
+    while il < n_layer {
+        let pre = "v.blk.${il}."
+        let ln1: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}ln1.weight"), true, cur, N, 1u64, D, mut ln1)
+        let q: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        let k: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        let v: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        linear_cached_par(cache, "${pre}attn_q.weight", ln1, N, D, D, mut q)
+        linear_cached_par(cache, "${pre}attn_k.weight", ln1, N, D, D, mut k)
+        linear_cached_par(cache, "${pre}attn_v.weight", ln1, N, D, D, mut v)
+        let qn: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        let kn: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        let vn: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}attn_q_norm.weight"), true, q, N, n_head, head_dim, mut qn)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}attn_k_norm.weight"), true, k, N, n_head, head_dim, mut kn)
+        rms_norm_blocks(mp.g, 0u64, false, v, N, n_head, head_dim, mut vn)
+        apply_rope_2d(mut qn, N, n_cols, n_head, head_dim, cos_tab, sin_tab)
+        apply_rope_2d(mut kn, N, n_cols, n_head, head_dim, cos_tab, sin_tab)
+        let ah: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        attention_par(qn, kn, vn, N, n_head, n_head, head_dim, false, 0u64, mut ah)
+        let ao: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        linear_cached_par(cache, "${pre}attn_out.weight", ah, N, D, D, mut ao)
+        let pa: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}attn_post_norm.weight"), true, ao, N, 1u64, D, mut pa)
+        let h: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        let i4: u64 = 0
+        while i4 < N * D { h.set(i4, pa.get(i4) + cur.get(i4)); i4 += 1u64 }
+        let ln2: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}ln2.weight"), true, h, N, 1u64, D, mut ln2)
+        let gate: buf<f32> = std.buf.filled(N * n_ff, 0.0f32)
+        let up: buf<f32> = std.buf.filled(N * n_ff, 0.0f32)
+        linear_cached_par(cache, "${pre}ffn_gate.weight", ln2, N, D, n_ff, mut gate)
+        linear_cached_par(cache, "${pre}ffn_up.weight", ln2, N, D, n_ff, mut up)
+        let gi: u64 = 0
+        while gi < N * n_ff { gate.set(gi, gelu_tanh(gate.get(gi)) * up.get(gi)); gi += 1u64 }
+        let down: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        linear_cached_par(cache, "${pre}ffn_down.weight", gate, N, n_ff, D, mut down)
+        let pf: buf<f32> = std.buf.filled(N * D, 0.0f32)
+        rms_norm_blocks(mp.g, tensor_offset(mp.g, "${pre}ffn_post_norm.weight"), true, down, N, 1u64, D, mut pf)
+        let i5: u64 = 0
+        while i5 < N * D { cur.set(i5, h.get(i5) + pf.get(i5)); i5 += 1u64 }
+        il += 1u64
+    }
+    // 5. 3x3 average pooling over patches, scale by sqrt(D).
+    let merge = mp.n_merge
+    let out_cols = n_cols / merge
+    let out_rows = n_rows / merge
+    let n_out = out_cols * out_rows
+    let pooled: buf<f32> = std.buf.filled(n_out * D, 0.0f32)
+    let sqrt_d = std.f32.sqrt(D.to_f32())
+    let inv9 = 1.0f32 / (merge * merge).to_f32()
+    let ty: u64 = 0
+    while ty < out_rows {
+        let tx: u64 = 0
+        while tx < out_cols {
+            let tok = ty * out_cols + tx
+            let j: u64 = 0
+            while j < D {
+                let sum: f32 = 0.0f32
+                let dy: u64 = 0
+                while dy < merge {
+                    let dx: u64 = 0
+                    while dx < merge {
+                        let pidx = (ty * merge + dy) * n_cols + tx * merge + dx
+                        sum += cur.get(pidx * D + j)
+                        dx += 1u64
+                    }
+                    dy += 1u64
+                }
+                pooled.set(tok * D + j, sum * inv9 * sqrt_d)
+                j += 1u64
+            }
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    // 6. RMSNorm (no weight) then projection to 512.
+    let pnorm: buf<f32> = std.buf.filled(n_out * D, 0.0f32)
+    rms_norm_blocks(mp.g, 0u64, false, pooled, n_out, 1u64, D, mut pnorm)
+    let rows: buf<f32> = std.buf.filled(n_out * mp.proj_dim, 0.0f32)
+    linear_cached_par(cache, "mm.input_projection.weight", pnorm, n_out, D, mp.proj_dim, mut rows)
+    let outv: Vec<f32> = Vec.with_capacity(n_out * mp.proj_dim)
+    let r: u64 = 0
+    while r < n_out * mp.proj_dim { outv.push(rows.get(r)); r += 1u64 }
+    ImageEmbed { rows: outv, n_tokens: n_out }
+}
+
+priv fn put_token_row(g: Gguf, id: u32, mut x: buf<f32>, row: u64, H: u64, sqrt_h: f32, mut tmp: buf<f32>) {
+    let emb_off = tensor_offset(g, "token_embd.weight")
+    let row_bytes = (H / 32u64) * 34u64
+    dequant_q8_row(g, emb_off + id.to_u64() * row_bytes, H, mut tmp)
+    let j: u64 = 0
+    while j < H {
+        x.set(row * H + j, tmp.get(j) * sqrt_h)
+        j += 1u64
+    }
+}
+
+/// Embeds external soft-token rows spliced between media markers:
+/// <bos> <beg> [rows] <end> <eos>, then runs the text model and returns its normalized vector.
+pub fn embed_soft_rows(g: Gguf, cache: WeightCache, rows: [f32], n_tokens: u64, beg_id: u32, end_id: u32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let Ht = g.n_embd.to_u64()
+    let sqrt_h = std.f32.sqrt(Ht.to_f32())
+    let T = n_tokens + 4u64
+    let x: buf<f32> = std.buf.filled(T * Ht, 0.0f32)
+    let tmp: buf<f32> = std.buf.filled(Ht, 0.0f32)
+    put_token_row(g, g.bos_id, mut x, 0u64, Ht, sqrt_h, mut tmp)
+    put_token_row(g, beg_id, mut x, 1u64, Ht, sqrt_h, mut tmp)
+    let r: u64 = 0
+    while r < n_tokens {
+        let j: u64 = 0
+        while j < Ht {
+            x.set((2u64 + r) * Ht + j, rows[r * Ht + j])
+            j += 1u64
+        }
+        r += 1u64
+    }
+    put_token_row(g, end_id, mut x, 2u64 + n_tokens, Ht, sqrt_h, mut tmp)
+    put_token_row(g, g.eos_id, mut x, 3u64 + n_tokens, Ht, sqrt_h, mut tmp)
+    forward_rows(g, cache, mut x, T)
+}
+
+/// Fallback decoder through the image package: covers formats our PNG/JPEG codecs do not
+/// (progressive JPEG, indexed/interlaced/16-bit PNG, GIF, WebP, BMP, TIFF, QOI, PPM, TGA).
+priv fn decode_image_pkg(bytes: [u8]) -> Result<ImageRgb, str> needs { MacMedia } {
+    let decoded: Option<image.Image> = try { .Some(image.decode(bytes, image.Caps.default())?) } catch { _ => .None }
+    match decoded {
+        .Some(img) => {
+            let w = img.w.to_u64()
+            let h = img.h.to_u64()
+            let n = w * h
+            if img.pixels.len() < n * 4u64 { return .Err("short image raster") }
+            let rgb: Vec<u8> = Vec.with_capacity_u8(n * 3u64)
+            let p: [u8] = img.pixels.view_of()
+            let i: u64 = 0
+            while i < n {
+                let b = i * 4u64
+                rgb.push(p[b])
+                rgb.push(p[b + 1u64])
+                rgb.push(p[b + 2u64])
+                i += 1u64
+            }
+            .Ok(ImageRgb { w, h, rgb })
+        }
+        .None => imageio_rgb(bytes, 0u64),
+    }
+}
+
+/// Renders SVG bytes to packed RGB8 fitted inside max_pixel (keeping aspect) and composited
+/// onto white; rejects results whose long side is under min_side.
+pub fn prepare_svg(bytes: [u8], max_pixel: u64, min_side: u64) -> Result<ImageRgb, str> {
+    let req = if max_pixel == 0u64 { 1024u64 } else { max_pixel }
+    let vp = try { svg.probe_svg_viewport(bytes, req, req)? } catch { _ => return .Err("unreadable SVG") }
+    let w = if vp.width == 0u64 { req } else { vp.width }
+    let h = if vp.height == 0u64 { req } else { vp.height }
+    let surf = try { svg.render(bytes, w, h)? } catch { _ => return .Err("unreadable SVG") }
+    let sw = surf.width
+    let sh = surf.height
+    let pixels = surf.pixels
+    let n = sw * sh
+    let p: [u8] = pixels.view_of()
+    let rgb: Vec<u8> = Vec.with_capacity_u8(n * 3u64)
+    let i: u64 = 0
+    while i < n {
+        let b = i * 4u64
+        let a = p[b + 3u64].to_u64()
+        let ia = 255u64 - a
+        let r = (p[b].to_u64() * a + 255u64 * ia + 127u64) / 255u64
+        let g = (p[b + 1u64].to_u64() * a + 255u64 * ia + 127u64) / 255u64
+        let bl = (p[b + 2u64].to_u64() * a + 255u64 * ia + 127u64) / 255u64
+        rgb.push(r.to_u8())
+        rgb.push(g.to_u8())
+        rgb.push(bl.to_u8())
+        i += 1u64
+    }
+    let longest = if sw > sh { sw } else { sh }
+    if longest < min_side { return .Err("image too small") }
+    .Ok(ImageRgb { w: sw, h: sh, rgb })
+}
+
+/// Decodes image bytes into packed RGB8: PNG and baseline JPEG use the built-in codecs, other
+/// formats (and anything they reject, like progressive JPEG) fall back to the image package.
+pub fn decode_image_rgb(bytes: [u8]) -> Result<ImageRgb, str> needs { MacMedia } {
+    let first: Result<ImageRgb, str> = if bytes.len >= 2u64 && bytes[0] == 255u8 && bytes[1] == 216u8 {
+        jpeg_decode_rgb(bytes)
+    } else if bytes.len >= 4u64 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8 {
+        png_decode_rgb(bytes)
+    } else {
+        .Err("unknown format")
+    }
+    match first {
+        .Ok(img) => .Ok(img),
+        .Err(_) => decode_image_pkg(bytes),
+    }
+}
+
+/// Applies DigUp's ImageExtractor.prepare sizing to a decoded picture: rejects pictures
+/// whose long side is under min_side (256 px) and scales the long side down to max_pixel
+/// (1536 for screenshots, 1024 for photos) when it is larger.
+priv fn fit_image(move img: ImageRgb, max_pixel: u64, min_side: u64) -> Result<ImageRgb, str> {
+    let longest = if img.w > img.h { img.w } else { img.h }
+    if longest < min_side { return .Err("image too small") }
+    if longest <= max_pixel { return .Ok(img) }
+    let scale = max_pixel.to_f64() / longest.to_f64()
+    let nw0 = (img.w.to_f64() * scale + 0.5).to_i64()
+    let nh0 = (img.h.to_f64() * scale + 0.5).to_i64()
+    let nw = if nw0 < 1i64 { 1u64 } else { nw0.to_u64() }
+    let nh = if nh0 < 1i64 { 1u64 } else { nh0.to_u64() }
+    let rgb = resize_bicubic(img.rgb.view_of(), img.w, img.h, nw, nh)
+    .Ok(ImageRgb { w: nw, h: nh, rgb })
+}
+
+/// Prepares PNG bytes for the index.
+pub fn prepare_image_png(png_bytes: [u8], max_pixel: u64, min_side: u64) -> Result<ImageRgb, str> {
+    let img = match png_decode_rgb(png_bytes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    fit_image(move img, max_pixel, min_side)
+}
+
+/// Prepares PNG or JPEG bytes for the index.
+pub fn prepare_image(bytes: [u8], max_pixel: u64, min_side: u64) -> Result<ImageRgb, str> needs { MacMedia } {
+    let img = match decode_image_rgb(bytes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    fit_image(move img, max_pixel, min_side)
+}
+
+/// Embeds one decoded packed-RGB picture with EmbeddingGemma 2: the soft-token budget sizing
+/// runs the vision tower, whose rows are spliced into the text sequence
+/// <bos> <|image> [soft tokens] <image|> <eos> and run through the text model.
+pub fn embed_image_rgb(g: Gguf, cache: WeightCache, mp: Mmproj, mp_cache: WeightCache, img: ImageRgb, budget: u64) -> Result<Vec<f32>, str> needs { std.tasks.Tasks } {
+    let target = match target_size(img.h, img.w, budget) { .Some(t) => t, .None => return .Err("image too thin to embed") }
+    let H = target.0
+    let W = target.1
+    let resized = if H == img.h && W == img.w { img.rgb.clone() } else { resize_bicubic(img.rgb.view_of(), img.w, img.h, W, H) }
+    let vis = vision_embed(mp, mp_cache, resized, W, H)
+    let n = vis.n_tokens
+    let img_beg = match g.token_to_id.lookup_str("<|image>") { .Some(id) => id, .None => 255999u32 }
+    let img_end = match g.token_to_id.lookup_str("<image|>") { .Some(id) => id, .None => 258882u32 }
+    .Ok(embed_soft_rows(g, cache, vis.rows.view_of(), n, img_beg, img_end))
+}
+
+/// Embeds one PNG or JPEG picture with EmbeddingGemma 2.
+pub fn embed_image(g: Gguf, cache: WeightCache, mp: Mmproj, mp_cache: WeightCache, image_bytes: [u8], budget: u64) -> Result<Vec<f32>, str> needs { std.tasks.Tasks, MacMedia } {
+    let img = match decode_image_rgb(image_bytes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    embed_image_rgb(g, cache, mp, mp_cache, img, budget)
+}

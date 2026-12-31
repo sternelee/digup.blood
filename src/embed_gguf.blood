@@ -144,7 +144,7 @@ pub fn hex_digit(b: u8) -> u32 {
     0
 }
 
-priv fn skip_value(b: [u8], ty: u32, mut at: u64) -> u64 {
+pub fn skip_value(b: [u8], ty: u32, mut at: u64) -> u64 {
     if ty == 8 {
         let n = le_u64(b, at)
         at += 8 + n
