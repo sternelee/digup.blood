@@ -74,14 +74,15 @@ test "preview bytes wait for settle to upload" {
     assert thumb_id(s, "p|screenshot|/Users/me/Pictures/screenshot.png|") == 0u64
 }
 
-test "the search panel renders with sample results and saves a shot" {
+test "the launcher renders with sample results and saves shots" {
     provide { zrowui_ui.Headless, std.sys.Host } {
-        let sess = zrowui_ui.AppSession.new<Msg>(zrowui_ui.AppConfig.default_with("DigUp", 1080u32, 720u32)) catch { _ => { assert false; return } }
+        let sess = zrowui_ui.AppSession.new<Msg>(zrowui_ui.AppConfig.default_with("DigUp", 920u32, 580u32)) catch { _ => { assert false; return } }
         defer sess.close()
         let st = State {
             query: "invoice payment".clone(),
             status: "4 results for invoice payment  ·  semantic + words".clone(),
             results: sample_rows(),
+            results_query: "invoice payment".clone(),
             selected: 1u64,
             db_path: "/Users/me/.digup/index.sqlite".clone(),
             code_path: "/Users/me/.digup/code.sqlite".clone(),
@@ -102,6 +103,11 @@ test "the search panel renders with sample results and saves a shot" {
         if msgs[0u64] is .Filter(v) { assert v == "image" } else { assert false }
         std.sys.Fs.make_dir_all(".shots") catch { _ => () }
         sess.save_png(".shots/digupui.png") catch { _ => { assert false } }
+        // Info modal shot.
+        st.show_info = true
+        sess.mount(main_view(st))
+        let _ = sess.step_frame() catch { _ => { assert false; return } }
+        sess.save_png(".shots/digupui-info.png") catch { _ => { assert false } }
     }
 }
 
@@ -151,4 +157,50 @@ test "worker search and preview round-trip with a real index" {
         desk.close()
         jobs.close()
     }
+}
+
+test "fresh Enter opens the selected result instead of searching again" {
+    let s = State { query: "invoice payment".clone() }
+    apply_msg(mut s, .Submit, zrowui_ui.UiEvent.empty())
+    assert s.outbox.len() == 1u64
+    apply_msg(mut s, .Results { seq: 1u64, rows: sample_rows(), status: "4 results".clone() }, zrowui_ui.UiEvent.empty())
+    let before = s.outbox.len()
+    apply_msg(mut s, .Submit, zrowui_ui.UiEvent.empty())
+    assert s.outbox.len() == before + 1u64
+    if s.outbox[s.outbox.len() - 1u64] is .Open { path, reveal } {
+        assert path == "/Users/me/Documents/lease.txt" && !reveal
+    } else {
+        assert false
+    }
+    // A changed query is not fresh, so Enter forces a search instead.
+    s.query = "lease".clone()
+    apply_msg(mut s, .Submit, zrowui_ui.UiEvent.empty())
+    if s.outbox[s.outbox.len() - 1u64] is .Search { seq, text, .. } {
+        assert seq == 2u64 && text == "lease"
+    } else {
+        assert false
+    }
+}
+
+test "Escape closes info, clears the query, then asks to quit" {
+    let s = State { query: "invoice".clone(), results: sample_rows(), show_info: true, results_query: "invoice".clone() }
+    apply_msg(mut s, .Escape, zrowui_ui.UiEvent.empty())
+    assert !s.show_info && s.query == "invoice" && !s.want_quit
+    apply_msg(mut s, .Escape, zrowui_ui.UiEvent.empty())
+    assert s.query == "" && s.results.len() == 0u64 && !s.want_quit
+    apply_msg(mut s, .Escape, zrowui_ui.UiEvent.empty())
+    assert s.want_quit
+}
+
+test "typing schedules a debounce alarm and clearing cancels it" {
+    let host = zrowui_host.Desk.new(zrowui_host.Screen.of_size(920.0f32, 580.0f32))
+    let s = State { results: sample_rows(), results_query: "invoice".clone() }
+    on_query(mut s, "inv".clone(), mut host)
+    assert s.query == "inv" && s.alarm_id != 0u64
+    let first = s.alarm_id
+    on_query(mut s, "invoice".clone(), mut host)
+    assert s.alarm_id != 0u64 && s.alarm_id != first
+    assert s.results.len() == 4u64
+    on_query(mut s, "".clone(), mut host)
+    assert s.alarm_id == 0u64 && s.results.len() == 0u64 && s.results_query == ""
 }

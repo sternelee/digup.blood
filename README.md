@@ -52,16 +52,17 @@ Core engine CLI with text embeddings and hybrid search:
   focus (definers, C-style definitions, declarations) shown as `lines A-B line N`.
   Notebooks (`.ipynb`) are read via a light JSON scan of code/markdown cell sources.
 - **Native GUI** (`digupui`, built with the [zrowui](https://github.com/StringNick/zrowui)
-  framework, `zrowui_ui` 0.4.0): dark DigUp-style search panel written as a declarative
-  `Windows` app — heading, search field + Search button, kind filter chips, a scrollable
-  result list with thumbnails and kind badges, a preview/detail pane with Open / Reveal in
-  Finder, a footer with status + counts and an Info modal. Slow work runs beside the
-  interface on a `zrowui_lane` worker: the EmbeddingGemma 2 text model + dequantized f32 cache
-  are loaded once and stay resident in the worker for the life of the window (~70 ms/query in
-  release after load), and previews render there too through `src/preview.blood`
-  (images/screenshots downscale, PDF matched page, video frame at the matched second). The UI
-  thread uploads returned RGBA8 via `AppSession.upload_image_rgba` into `image_view` nodes for
-  128 px row thumbnails and a 768 px detail preview (cached by kind/path/loc).
+  framework, `zrowui_ui` 0.4.0): a Raycast-style launcher for local files in a compact
+  920x580 window — one command bar (brand mark + search field + model-status dot + Info),
+  debounced live search as you type (140 ms), kind scope chips, a keyboard-driven result list
+  with thumbnails and kind badges, a preview/detail pane with Open / Reveal in Finder, and a
+  footer with status, count and shortcut hints. Slow work runs beside the interface on a
+  `zrowui_lane` worker: the EmbeddingGemma 2 text model + dequantized f32 cache are loaded
+  once and stay resident in the worker for the life of the window (~70 ms/query in release
+  after load), and previews render there too through `src/preview.blood` (images/screenshots
+  downscale, PDF matched page, video frame at the matched second). The UI thread uploads
+  returned RGBA8 via `AppSession.upload_image_rgba` into `image_view` nodes for 128 px row
+  thumbnails and a 768 px detail preview (cached by kind/path/loc).
 
 ### EmbeddingGemma 2 text model (ported, verified)
 
@@ -205,24 +206,33 @@ Not yet ported (large architectural work):
 
 ## Native GUI (digupui / zrowui)
 
-`src/digupui.blood` is a native desktop app built on the zrowui framework (`zrowui_ui`,
-`zrowui_lane`, `zrowui_host`, pinned in `package.lock`) and modelled on DigUp's search panel.
-The window is a declarative `Windows<Win, Msg>` state:
+`src/digupui.blood` is a Raycast-style file launcher built on the zrowui framework
+(`zrowui_ui`, `zrowui_lane`, `zrowui_host`, pinned in `package.lock`). The window is a
+declarative `Windows<Win, Msg>` state:
 
-- **Header**: `DigUp` heading, "local multimodal search" subtitle, a model-status badge
-  (`model ready` / `model loading` / `words only`) and an `Info` button that opens a modal
-  with the main index path, code index path, text model path and model note.
-- **Search row**: a styled `text_field` ("Describe it: payment error screenshot  or  code:
-  retry with backoff") with Enter submit and a primary `Search` button.
-- **Filter row**: pill chips for All / Doc / Image / Audio / Video / Code; selecting a chip
-  keeps only that kind and jumps the selection to the first matching hit.
-- **Body**: a 380 pt result panel (keyed, scrollable rows with a 44 pt thumbnail or kind glyph,
-  file name, kind badge, meta line and one-line excerpt; selected row highlighted, click to
-  select) and a detail card (name, path, kind badge + meta, large preview image fitted to
-  520x300, excerpt, `Open` / `Reveal in Finder` actions). Up/Down and Escape chords work on the
-  page; a footer shows the status text and "N shown / M" counter.
-- **Empty/loading states**: "No results yet" or "Searching…" in the list; "Nothing selected"
-  in the detail card.
+- **Command bar**: brand mark + `DigUp` wordmark, the search field (autofocused, placeholder
+  "Search files, screenshots, sounds or code: retry with backoff"), a model-status dot
+  (`model ready` / `model loading` / `words only`) and an `Info` button opening a modal with
+  the main/code index paths, model path and model note.
+- **Live search**: typing schedules a 140 ms debounce alarm on the host desk (`Desk.after`);
+  when it fires the query is embedded and searched without pressing a button. Previous
+  results stay visible until the new ones arrive; results are applied only when their
+  sequence matches the latest search. Clearing the query clears the list.
+- **Scope chips**: compact pill chips for All / Doc / Image / Audio / Video / Code; selecting
+  one filters the list and jumps the selection to the first visible hit.
+- **Result list**: 340 pt panel with keyed, scrollable rows — selected rows show an accent
+  bar and tinted background; each row has a 40 pt thumbnail (or kind glyph), file name, kind
+  badge, meta line (z/cos or bm25, code lines/focus) and a one-line excerpt. Up/Down skips
+  filtered-out rows; click selects.
+- **Preview pane**: hero preview image fitted to 460x190 (or a "Rendering preview…" / error
+  placeholder), then name + kind badge, path, meta, divider, excerpt and `Open` /
+  `Reveal in Finder` actions. Non-previewable kinds (doc/code/audio) show the text card.
+- **Keyboard**: `Enter` opens the highlighted result when the list is fresh for the query,
+  otherwise forces an immediate search; `Meta+Enter` reveals it in Finder; `ArrowUp` /
+  `ArrowDown` move the selection; `Escape` closes the Info modal, then clears the query, then
+  quits; `Meta+I` toggles Info. The footer shows status text, `N / M` count and shortcut hints.
+- **States**: empty launcher prompt ("Search your files"), "Searching…", "No matches for
+  <query>", and a "Preview" empty state.
 
 `State` updates through messages (`apply_msg`); work that can wait is sent as `Job`s to a
 `zrowui_lane.Lane<Job, Msg>` worker (`beside`):
@@ -232,8 +242,7 @@ The window is a declarative `Windows<Win, Msg>` state:
   answers `ModelLoaded`. `Job.Search` embeds the query (`query_prompt` / `code_query_prompt`)
   with that resident model and runs `hybrid_search` (or `keyword_search` when the model is
   absent/unloaded) on the main index (`DIGUP_DB` or `~/.digup/index.sqlite`) or, for a `code:`
-  prefix, on `code.sqlite` beside it. Rows carry kind, meta (z/cos or bm25, code lines/focus)
-  and excerpt; results replace the list only when their sequence matches the latest search.
+  prefix, on `code.sqlite` beside it.
 - **Thumbnail previews**: results queue `Job.Preview` requests rendered by
   `digup.render_preview` (`src/preview.blood`: image/screenshot decode and downscale, PDF
   matched page via `pdf_render_page`, video frame at the matched second via
@@ -253,8 +262,9 @@ for their transitive packages in `package.blood`. The GUI still links the same
 `native/macos_media.m` bridge and process capability as the CLI.
 
 `blood test` includes headless zrowui tests (`src/digupui_tests.blood`) that drive the update
-logic, render the search panel through `AppSession` + `Headless` and write
-`.shots/digupui.png`. Setting `DIGUP_GUI_TEST_DB` to an indexed SQLite file also runs an
+logic (filters, debounce alarm, fresh-Enter open, Escape flow, preview request dedupe), render
+the launcher and Info modal through `AppSession` + `Headless` into `.shots/digupui.png` and
+`.shots/digupui-info.png`. Setting `DIGUP_GUI_TEST_DB` to an indexed SQLite file also runs an
 end-to-end worker test (model load, hybrid search, preview render).
 
 ## Build and test
@@ -264,7 +274,7 @@ The package requires Blood 0.0.28 (declared as `toolchain: "0.0.28"` in `package
 
 ```sh
 blood check
-blood test                       # 61 tests incl. headless zrowui render/update tests
+blood test                       # 64 tests incl. headless zrowui render/update tests
 blood build --release digup.main -o digup                 # CLI
 blood build --release gemmatool.main -o gemmatool         # dev tool
 blood build --release digupui.main -o digup-gui           # zrowui GUI (~12 MB)
@@ -272,7 +282,7 @@ blood build --release digupui.main -o digup-gui           # zrowui GUI (~12 MB)
 
 `package.lock` pins `bsqlite`, `image`, `pdf`, `flac`, `svg` and zrowui packages to resolvable
 commits; run `blood pkg lock` after changing `package.blood`. `blood test` writes the rendered
-search panel to `.shots/digupui.png` (ignored by git).
+launcher to `.shots/digupui.png` and `.shots/digupui-info.png` (ignored by git).
 
 ## Layout
 
