@@ -11,9 +11,9 @@ Package {
         Dep { name: "pdf", source: .Blood },
         Dep { name: "flac", source: .Blood },
         Dep { name: "svg", source: .Blood },
-        Dep { name: "zrowui_ui", source: .Git { url: "https://github.com/StringNick/zrowui.git", tag: "latest", path: "pkg/zrowui_ui" }, caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio], allow_ffi: true },
-        Dep { name: "zrowui_host", source: .Git { url: "https://github.com/StringNick/zrowui.git", tag: "latest", path: "pkg/host" }, caps: [.Clock, .Scheduler], allow_ffi: true },
-        Dep { name: "zrowui_lane", source: .Git { url: "https://github.com/StringNick/zrowui.git", tag: "latest", path: "pkg/lane" }, caps: [.Clock, .Scheduler], allow_ffi: true },
+        Dep { name: "zrowui_ui", source: .Git { url: "https://github.com/StringNick/zrowui.git", tag: "v0.4.0", path: "pkg/zrowui_ui" }, caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio], allow_ffi: true },
+        Dep { name: "zrowui_host", source: .Git { url: "https://github.com/StringNick/zrowui.git", tag: "v0.4.0", path: "pkg/host" }, caps: [.Clock, .Scheduler], allow_ffi: true },
+        Dep { name: "zrowui_lane", source: .Git { url: "https://github.com/StringNick/zrowui.git", tag: "v0.4.0", path: "pkg/lane" }, caps: [.Clock, .Scheduler], allow_ffi: true },
     ]
     grants: [
         Grant { via: ["zrowui_ui", "zrowui_core_ax"], source: .Git { url: "https://github.com/StringNick/zrowui.git", path: "pkg/core_ax" }, allow_ffi: true },
