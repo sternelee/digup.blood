@@ -30,7 +30,9 @@ env:
 
 jobs:
   release:
-    runs-on: macos-latest
+    # zrowui v0.4.0's AppKit bridge uses macOS 27 SDK symbols (NSViewCornerConfiguration),
+    # so the macos-26 image (Xcode 26.x) cannot compile it; macos-27 ships Xcode 27.
+    runs-on: macos-27
     steps:
       - uses: actions/checkout@v4
 
