@@ -23,6 +23,11 @@ on:
 permissions:
   contents: write
 
+env:
+  # package.blood pins toolchain 0.0.28; the latest Blood rejects older pins unless the
+  # checkout is explicitly trusted, so run every blood command with the pinned toolchain.
+  BLOOD_TOOLCHAIN: "0.0.28"
+
 jobs:
   release:
     runs-on: macos-latest
