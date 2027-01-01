@@ -314,6 +314,29 @@ blood build --release digupui.main -o digup-gui           # zrowui GUI (~12 MB)
 commits; run `blood pkg lock` after changing `package.blood`. `blood test` writes the rendered
 launcher, Settings and folder picker to `.shots/digupui.png`, `.shots/digupui-settings.png` and `.shots/digupui-picker.png` (ignored by git).
 
+### Packaging a macOS DMG
+
+`scripts/package-macos.sh` builds the release GUI into a `DigUp.app` bundle (Info.plist,
+pixel blood-drop `AppIcon.icns` drawn by `scripts/make-icon.py`, ad-hoc signature) and wraps it
+in `dist/DigUp-<version>.dmg` with an `/Applications` drop link:
+
+```sh
+scripts/package-macos.sh                 # ad-hoc signed DMG -> dist/DigUp-0.1.0.dmg
+```
+
+For distribution, set a Developer ID identity and a `notarytool` keychain profile; the app and
+the DMG are then signed with the hardened runtime, notarized and stapled:
+
+```sh
+SIGN_ID="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE=DigUp scripts/package-macos.sh
+```
+
+`VERSION` and `BUILD_NUMBER` override the version (default: the `package.blood` version and a
+timestamp). The DMG contains a self-contained arm64 binary that links only system frameworks.
+Do not keep a built binary named `digup.blood` in the repo root: the compiler scans `*.blood`
+files as sources and fails with `invalid UTF-8`.
+
 ## Layout
 
 ```
