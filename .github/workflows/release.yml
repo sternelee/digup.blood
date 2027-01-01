@@ -1,0 +1,92 @@
+name: Release DMG
+
+# Builds the zrowui GUI as DigUp.app, packages a DMG and publishes it on a GitHub Release
+# for every version tag (v0.1.0, v0.2.0, ...). Manual runs only upload a build artifact.
+#
+# Unsigned by default (ad-hoc signature). To ship signed + notarized builds, add these secrets:
+#   MACOS_SIGN_ID   Developer ID Application: Your Name (TEAMID)
+#   APPLE_ID        Apple ID used for notarization
+#   APPLE_PASSWORD  app-specific password from appleid.apple.com
+#   APPLE_TEAM_ID   10-character team ID
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override (default: package.blood version)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood/toolchains
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ hashFiles('package.blood', 'package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-
+
+      - name: Install icon-drawing dependency (Pillow)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet pillow
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: blood test
+
+      - name: Build and package the DMG
+        env:
+          MACOS_SIGN_ID: ${{ secrets.MACOS_SIGN_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            export VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            export VERSION="${{ inputs.version }}"
+          fi
+          export SIGN_ID="${MACOS_SIGN_ID:-}"
+          if [[ -n "$SIGN_ID" && -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            xcrun notarytool store-credentials DigUp \
+              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID"
+            export NOTARY_PROFILE=DigUp
+          else
+            echo "No signing secrets configured: producing an ad-hoc signed DMG"
+          fi
+          scripts/package-macos.sh
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DigUp-dmg
+          path: dist/DigUp-*.dmg
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: DigUp ${{ github.ref_name }}
+          files: dist/DigUp-*.dmg
+          generate_release_notes: true

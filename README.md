@@ -337,6 +337,16 @@ timestamp). The DMG contains a self-contained arm64 binary that links only syste
 Do not keep a built binary named `digup.blood` in the repo root: the compiler scans `*.blood`
 files as sources and fails with `invalid UTF-8`.
 
+### Release workflow
+
+`.github/workflows/release.yml` runs on `macos-latest` for every `v*` tag (or manually via
+`workflow_dispatch`, which only uploads a build artifact). It installs Blood, caches the
+toolchain and package cache, runs `blood test`, packages the DMG with the tag version
+(`v0.2.0` -> `DigUp-0.2.0.dmg`), uploads it as an artifact and publishes a GitHub Release with
+generated notes. Add the `MACOS_SIGN_ID`, `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID`
+secrets to also sign with a Developer ID and notarize; without them the release DMG is ad-hoc
+signed.
+
 ## Layout
 
 ```
