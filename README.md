@@ -339,8 +339,9 @@ files as sources and fails with `invalid UTF-8`.
 
 ### Release workflow
 
-`.github/workflows/release.yml` runs on `macos-latest` for every `v*` tag (or manually via
-`workflow_dispatch`, which only uploads a build artifact). It installs Blood, caches the
+`.github/workflows/release.yml` runs on the `xcode-27` runner (zrowui's AppKit bridge needs
+the macOS 27 SDK) for every `v*` tag (or manually via `workflow_dispatch`, which only uploads a
+build artifact). It installs Blood, caches the
 toolchain and package cache, runs `blood test`, packages the DMG with the tag version
 (`v0.2.0` -> `DigUp-0.2.0.dmg`), uploads it as an artifact and publishes a GitHub Release with
 generated notes. Add the `MACOS_SIGN_ID`, `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID`
