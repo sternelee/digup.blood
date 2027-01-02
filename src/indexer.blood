@@ -39,13 +39,28 @@ pub fn index_roots(mut db: bsqlite.Database, roots: [str], options: IndexOptions
         mut_model = .Some(loaded)
         mut_cache = .Some(built)
     }
+    // Re-index when the fingerprint or vector source changes: options, model, or chunking
+    // rules alter vectors, so old segments must not be mixed with new ones.
     let fp = get_meta(mut db, "fingerprint")?
-    if fp is .None {
-        set_meta(mut db, "fingerprint", options.fingerprint())?
-    }
     let vs = get_meta(mut db, "vector_source")?
-    if vs is .None {
-        set_meta(mut db, "vector_source", mut_vector_source)?
+    let fp_now = options.fingerprint()
+    let fp_same = match fp { .None => true, .Some(v) => v == fp_now.clone() }
+    if fp_same {
+        set_meta(mut db, "fingerprint", fp_now.clone())?
+    } else {
+        let _ = db.exec("DELETE FROM fts")?
+        let _ = db.exec("DELETE FROM segments")?
+        let _ = db.exec("DELETE FROM files")?
+        set_meta(mut db, "fingerprint", fp_now.clone())?
+    }
+    let vs_same = match vs { .None => true, .Some(v) => v == mut_vector_source.clone() }
+    if vs_same {
+        set_meta(mut db, "vector_source", mut_vector_source.clone())?
+    } else {
+        let _ = db.exec("DELETE FROM fts")?
+        let _ = db.exec("DELETE FROM segments")?
+        let _ = db.exec("DELETE FROM files")?
+        set_meta(mut db, "vector_source", mut_vector_source.clone())?
     }
     for c in report.candidates {
         if options.code {

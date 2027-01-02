@@ -33,6 +33,10 @@ pub enum Msg {
     PickerGo,
     PickerUp,
     PickerEnter(u64),
+    ListScroll,
+    PickerNext,
+    PickerPrev,
+    PickerPick,
     PickerChoose,
     DirListed { path: str, dirs: Vec<str>, parent: str, error: str },
     StartIndex,
@@ -106,6 +110,10 @@ pub struct State {
     pub results_query: str = "",
     pub alarm_id: u64 = 0u64,
     pub want_quit: bool = false,
+    // Result list scroll: kept visible when the selection moves by keyboard.
+    pub list_offset: f64 = 0.0f64,
+    pub list_max: f32 = 0.0f32,
+    pub picker_sel: u64 = 0u64,
     // Settings page state.
     pub show_settings: bool = false,
     pub show_picker: bool = false,
@@ -222,6 +230,36 @@ fn step_visible(s: State, dir: i64) -> u64 {
     s.selected
 }
 
+/// Index of the selected row within the visible list (after kind filtering).
+fn selected_visible_index(s: State) -> u64 {
+    let pos = 0u64
+    let i: u64 = 0u64
+    while i < s.results.len() && i < s.selected {
+        if matches_filter(s.results[i], s.kind_filter.clone()) { pos += 1u64 }
+        i += 1u64
+    }
+    pos
+}
+
+/// Scroll offset that keeps the selected row visible in the results list (nearest alignment).
+/// Uses the fixed row height the list actually renders at, clamped to the scrollable extent.
+fn follow_selection_offset(s: State) -> f64 {
+    let count = visible_count(s)
+    if count == 0u64 { return 0.0f64 }
+    let idx = selected_visible_index(s)
+    let row_h = 58.0f64
+    let gap = 4.0f64
+    let item = row_h + gap
+    let top = idx.to_f64() * item
+    let bottom = top + row_h
+    let viewport = 430.0f64  // command bar + chips + footer + padding in the 580 pt window
+    let cur = s.list_offset
+    let want = if top < cur { top } else if bottom > cur + viewport { bottom - viewport } else { cur }
+    let max = if s.list_max > 0.0f32 { s.list_max.to_f64() } else { count.to_f64() * item - viewport }
+    let clamped = if want < 0.0f64 { 0.0f64 } else if want > max { max } else { want }
+    clamped
+}
+
 fn vec_has_str(v: Vec<str>, k: str) -> bool {
     let i: u64 = 0u64
     while i < v.len() {
@@ -326,6 +364,7 @@ fn clear_results(mut s: State) {
     s.selected = 0u64
     s.big_key = ""
     s.preview_error = ""
+    s.list_offset = 0.0f64
 }
 
 /// Typing schedules a short debounce alarm; clearing the query clears the launcher list.
@@ -346,6 +385,9 @@ fn on_query(mut s: State, text: str, mut host: zrowui_host.Desk) {
 fn take_jobs(mut s: State) -> Vec<Job> {
     std.mem.replace<Vec<Job>>(mut s.outbox, [])
 }
+
+
+
 
 // ---- Settings helpers ----
 
@@ -551,6 +593,8 @@ fn initial_state() -> State needs { std.sys.Env, std.sys.Fs } {
     s
 }
 
+
+
 // ---- Background worker ----
 
 fn open_path(path: str, reveal: bool) needs { std.sys.Process } {
@@ -662,6 +706,7 @@ fn do_search(seq: u64, text: str, is_code: bool, target: str, model_ready: bool,
 
 /// The background lane worker: keeps the EmbeddingGemma 2 text model + dequantized weight cache
 /// resident for the life of the window and renders previews / opens files as asked.
+/// Download and indexing run on a separate thread so they never block interactive search.
 fn beside(port: std.sync.Channel<zrowui_lane.LaneWorker<Job, Msg>>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, digup.MacMedia, zrowui_lane.LoopWake } {
     let .Some(lane) = zrowui_lane.LaneWorker.at(port) else { return }
     defer lane.close()
@@ -781,15 +826,18 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
         .Select(i) => {
             if i != s.selected {
                 s.selected = i
+                s.list_offset = follow_selection_offset(s)
                 sync_previews(mut s)
             }
         },
         .Next => {
             s.selected = step_visible(s, 1i64)
+            s.list_offset = follow_selection_offset(s)
             sync_previews(mut s)
         },
         .Prev => {
             s.selected = step_visible(s, -1i64)
+            s.list_offset = follow_selection_offset(s)
             sync_previews(mut s)
         },
         .Open => {
@@ -826,8 +874,10 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
         .Filter(f) => {
             s.kind_filter = f.clone()
             s.selected = first_visible(s)
+            s.list_offset = follow_selection_offset(s)
             sync_previews(mut s)
         },
+        .ListScroll => { s.list_offset = ev.scroll_y.to_f64() },
         .ModelLoaded { ok, note } => {
             s.model_ready = ok
             s.model_note = note.clone()
@@ -842,6 +892,7 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
                 s.selected = first_visible(s)
                 s.big_key = ""
                 s.preview_error = ""
+                s.list_offset = 0.0f64
                 sync_previews(mut s)
             }
         },
@@ -867,6 +918,7 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
             s.picker_error = ""
             s.picker_dirs = Vec.new<str>()
             s.picker_parent = ""
+            s.picker_sel = 0u64
             let start = if s.roots.len() > 0u64 { s.roots[s.roots.len() - 1u64].clone() } else if s.home.len() > 0u64 { s.home.clone() } else { "/".clone() }
             s.picker_path = start.clone()
             s.outbox.push(Job.ListDirs { path: start })
@@ -878,6 +930,7 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
             s.picker_path = p.clone()
             s.picker_loading = true
             s.picker_error = ""
+            s.picker_sel = 0u64
             s.outbox.push(Job.ListDirs { path: p })
         },
         .PickerUp => {
@@ -885,6 +938,7 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
                 s.picker_path = s.picker_parent.clone()
                 s.picker_loading = true
                 s.picker_error = ""
+                s.picker_sel = 0u64
                 s.outbox.push(Job.ListDirs { path: s.picker_path.clone() })
             }
         },
@@ -893,7 +947,24 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
                 s.picker_path = s.picker_dirs[i].clone()
                 s.picker_loading = true
                 s.picker_error = ""
+                s.picker_sel = 0u64
                 s.outbox.push(Job.ListDirs { path: s.picker_path.clone() })
+            }
+        },
+        .PickerNext => {
+            if s.picker_dirs.len() > 0u64 && s.picker_sel + 1u64 < s.picker_dirs.len() { s.picker_sel += 1u64 }
+        },
+        .PickerPrev => {
+            if s.picker_sel > 0u64 { s.picker_sel -= 1u64 }
+        },
+        .PickerPick => {
+            if s.picker_sel < s.picker_dirs.len() {
+                let p = s.picker_dirs[s.picker_sel].clone()
+                s.picker_path = p.clone()
+                s.picker_error = ""
+                s.picker_loading = true
+                s.picker_sel = 0u64
+                s.outbox.push(Job.ListDirs { path: p })
             }
         },
         .PickerChoose => {
@@ -1350,7 +1421,7 @@ fn results_panel(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
         }
     }
     let area_style = zrowui_ui.Style.new().flex_grow(1.0f32).flex_basis(0.0f32).min_height(0.0f32)
-    let scroll = zrowui_ui.scroll_area<Msg>(area_style, move rows).with_id("results-scroll")
+    let scroll = zrowui_ui.scroll_area<Msg>(area_style, move rows).with_id("results-scroll").with_scroll_offset(0.0f64, s.list_offset).on_scroll(.ListScroll)
     let panel_st = zrowui_ui.Style.new()
         .flex_col()
         .width(340.0f32)
@@ -1545,7 +1616,7 @@ fn picker_modal(th: zrowui_ui.Theme, s: State) -> zrowui_ui.View<Msg> {
     while i < s.picker_dirs.len() {
         let nm = digup.base_name(s.picker_dirs[i].clone())
         let label = zrowui_ui.text<Msg>("> ${nm}", zrowui_ui.Style.new().font_size(12.0f32).mono().color(th.text_primary).flex_grow(1.0f32).max_lines(1u32).ellipsis())
-        let row_st = zrowui_ui.Style.new().flex_row().align_items(.Center).gap(8.0f32).padding_xy(10.0f32, 7.0f32).border_radius(0.0f32).background_color(th.bg_surface).border(1.0f32, th.border).hover_bg(th.secondary_hover).cursor(.Pointer).flex_shrink(0.0f32)
+        let row_st = zrowui_ui.Style.new().flex_row().align_items(.Center).gap(8.0f32).padding_xy(10.0f32, 7.0f32).border_radius(0.0f32).background_color(if i == s.picker_sel { zrowui_ui.with_alpha(th.primary, 26u8) } else { th.bg_surface }).border(1.0f32, if i == s.picker_sel { th.primary_hover } else { th.border }).hover_bg(th.secondary_hover).cursor(.Pointer).flex_shrink(0.0f32)
         dir_rows.push(zrowui_ui.row<Msg>(row_st, [label]).with_id("dir-${i}").on_click(.PickerEnter(i)))
         i += 1u64
     }
@@ -1641,6 +1712,11 @@ fn main_view(s: State) -> zrowui_ui.View<Msg> {
             .on_key("Meta+Enter", .Reveal)
             .on_key("Escape", .Escape)
             .on_key("Meta+,", .ToggleSettings)
+    } else if s.show_picker {
+        page_view = page_view
+            .on_key("ArrowDown", .PickerNext)
+            .on_key("ArrowUp", .PickerPrev)
+            .on_key("Enter", .PickerPick)
     }
     let overlay = if s.show_picker { picker_modal(th, s) } else if s.show_settings { settings_modal(th, s) } else { zrowui_ui.modal<Msg>(false, zrowui_ui.Style.new(), zrowui_ui.Style.new(), []) }
     // Flowing pixel "vein" strips frame the window top and bottom.

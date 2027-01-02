@@ -374,3 +374,45 @@ test "typing non-Latin text into the command bar renders and emits Query" {
         }
     }
 }
+
+test "keyboard navigation keeps the selected row visible in the results list" {
+    let rows: Vec<HitRow> = []
+    let i: u64 = 0u64
+    while i < 20u64 {
+        rows.push(HitRow { path: "/docs/f${i}.md".clone(), name: "f${i}.md".clone(), meta: "doc".clone(), excerpt: "text".clone(), kind_key: "doc".clone(), file_kind: "doc".clone(), loc: .None })
+        i += 1u64
+    }
+    let s = State { results: move rows, selected: 0u64 }
+    assert s.list_offset == 0.0f64
+    let j: u64 = 0u64
+    while j < 10u64 {
+        apply_msg(mut s, .Next, zrowui_ui.UiEvent.empty())
+        j += 1u64
+    }
+    assert s.selected == 10u64
+    assert s.list_offset > 0.0f64
+    // Filter narrows the visible rows and keeps the first one in view.
+    apply_msg(mut s, .Filter("image".clone()), zrowui_ui.UiEvent.empty())
+    assert s.list_offset == 0.0f64
+    apply_msg(mut s, .Filter("".clone()), zrowui_ui.UiEvent.empty())
+    assert s.selected == 0u64 && s.list_offset == 0.0f64
+    // Clicking a row also scrolls to it.
+    apply_msg(mut s, .Select(15u64), zrowui_ui.UiEvent.empty())
+    assert s.list_offset > 0.0f64
+}
+
+test "folder picker supports arrow navigation and Enter to enter a directory" {
+    let s = State { show_picker: true }
+    apply_msg(mut s, .DirListed { path: "/tmp".clone(), dirs: ["/tmp/A".clone(), "/tmp/B".clone(), "/tmp/C".clone()], parent: "/".clone(), error: "".clone() }, zrowui_ui.UiEvent.empty())
+    assert s.picker_sel == 0u64
+    apply_msg(mut s, .PickerNext, zrowui_ui.UiEvent.empty())
+    apply_msg(mut s, .PickerNext, zrowui_ui.UiEvent.empty())
+    assert s.picker_sel == 2u64
+    apply_msg(mut s, .PickerNext, zrowui_ui.UiEvent.empty())
+    assert s.picker_sel == 2u64
+    apply_msg(mut s, .PickerPrev, zrowui_ui.UiEvent.empty())
+    assert s.picker_sel == 1u64
+    apply_msg(mut s, .PickerPick, zrowui_ui.UiEvent.empty())
+    assert s.picker_path == "/tmp/B" && s.picker_sel == 0u64
+    if s.outbox[s.outbox.len() - 1u64] is .ListDirs { path, .. } { assert path == "/tmp/B" } else { assert false }
+}
