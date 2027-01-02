@@ -877,7 +877,10 @@ fn apply_msg(mut s: State, move msg: Msg, move ev: zrowui_ui.UiEvent) {
             s.list_offset = follow_selection_offset(s)
             sync_previews(mut s)
         },
-        .ListScroll => { s.list_offset = ev.scroll_y.to_f64() },
+        .ListScroll => {
+            s.list_offset = ev.scroll_y.to_f64()
+            s.list_max = ev.max_y
+        },
         .ModelLoaded { ok, note } => {
             s.model_ready = ok
             s.model_note = note.clone()
