@@ -35,6 +35,24 @@ priv fn is_dropped_format(c: u32) -> bool {
 pub fn is_indic(v: u32) -> bool { v >= 0x0900 && v <= 0x0DFF }
 pub fn is_arabic(v: u32) -> bool { v >= 0x0600 && v <= 0x06FF }
 
+/// Scripts written without spaces between words: Han, Hiragana, Katakana, Hangul, Thai, Lao,
+/// Myanmar and Khmer. A single character is a word there, and a word may sit inside a longer
+/// run of text, so keyword search treats these as prefix matches.
+pub fn is_unspaced_script(c: u32) -> bool {
+    if c >= 0x0E00 && c <= 0x0EFF { return true }       // Thai, Lao
+    if c >= 0x1000 && c <= 0x109F { return true }       // Myanmar
+    if c >= 0x1100 && c <= 0x11FF { return true }       // Hangul Jamo
+    if c >= 0x1780 && c <= 0x17FF { return true }       // Khmer
+    if c >= 0x3040 && c <= 0x30FF { return true }       // Hiragana, Katakana
+    if c >= 0x3130 && c <= 0x31FF { return true }       // Hangul compat, Katakana ext
+    if c >= 0x3400 && c <= 0x4DBF { return true }       // CJK ext A
+    if c >= 0x4E00 && c <= 0x9FFF { return true }       // CJK unified
+    if c >= 0xAC00 && c <= 0xD7AF { return true }       // Hangul syllables
+    if c >= 0xF900 && c <= 0xFAFF { return true }       // CJK compat
+    if c >= 0x20000 && c <= 0x2FA1F { return true }     // CJK ext B+
+    false
+}
+
 /// True for scripts that attach endings to words (Bengali, Hindi, Arabic): keyword search
 /// matches them as prefixes.
 pub fn inflects(word: str) -> bool {
@@ -44,32 +62,147 @@ pub fn inflects(word: str) -> bool {
     false
 }
 
+fn has_unspaced_script(word: str) -> bool {
+    for c: u32 in word.chars() {
+        if is_unspaced_script(c) { return true }
+    }
+    false
+}
+
+/// Whether keyword search should match `word` as a prefix. Inflecting scripts attach endings
+/// to words ("কুমির" → "কুমিরের", "مدرس" → "مدرسة"); unspaced scripts are split per character
+/// by `fts_text` and become adjacent phrases, so they need no prefix marker.
+pub fn prefix_word(word: str) -> bool {
+    inflects(word)
+}
+
+/// Text prepared for the keyword index and for keyword queries: every letter of a script
+/// written without spaces is surrounded by spaces, so the unicode61 tokenizer stores one token
+/// per character. A query for a word inside a run of characters then becomes an adjacent
+/// phrase of single-character tokens and matches anywhere, not just at the start of the run.
+pub fn fts_text(text: str) -> str {
+    let out: str = ""
+    for c: u32 in text.chars() {
+        if is_letter(c) && is_unspaced_script(c) {
+            if out.len > 0 && !is_ascii_space(out.byte(out.len - 1u64)) { out.push(" ") }
+            std.text.push_scalar(mut out, c)
+            out.push(" ")
+        } else if is_whitespace(c) {
+            // Collapse runs of whitespace (including the separators just added around CJK).
+            if out.len > 0 && !is_ascii_space(out.byte(out.len - 1u64)) { out.push(" ") }
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.trim()
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
 pub fn is_whitespace(c: u32) -> bool {
     c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0B || c == 0x0C || c == 0xA0 || c == 0x1680 ||
     (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
 }
 
-/// Letters, roughly: ASCII and the major letter blocks. Combining marks count as letters,
-/// like DigUp's CharacterSet.letters (Bengali vowel signs, Arabic harakat).
+/// Letters by Unicode's own Alphabetic property, plus the combining marks that stay inside
+/// words (Bengali vowel signs, Devanagari matras, Thai tone marks, Arabic harakat). Using the
+/// Unicode tables keeps every script's letters and keeps emoji and punctuation out.
 pub fn is_letter(c: u32) -> bool {
     if (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) { return true }
     if c < 0x80 { return false }
-    if c >= 0x00C0 && c <= 0x02AF { return true }
-    if c >= 0x0300 && c <= 0x036F { return true }
-    if c >= 0x0370 && c <= 0x1FFF { return true }
-    if c >= 0x2070 && c <= 0x218F { return true }
-    if c >= 0x2C00 && c <= 0xD7FF { return true }
-    if c >= 0xF900 && c <= 0xFDCF { return true }
-    if c >= 0xFDF0 && c <= 0xFFFD { return true }
-    if c >= 0x10000 && c <= 0x1FFFF { return true }
+    if std.text.is_alphabetic(std.text.Char(c)) { return true }
+    is_word_mark(c)
+}
+
+/// Combining marks (General Category M*) of the major scripts: they belong to the word they
+/// modify and must not split it.
+pub fn is_word_mark(c: u32) -> bool {
+    if c >= 0x0300 && c <= 0x036F { return true }       // combining diacriticals
+    if c >= 0x0483 && c <= 0x0489 { return true }       // Cyrillic marks
+    if c >= 0x0591 && c <= 0x05BD { return true }       // Hebrew
+    if c == 0x05BF || c == 0x05C1 || c == 0x05C2 || c == 0x05C4 || c == 0x05C5 || c == 0x05C7 { return true }
+    if c >= 0x0610 && c <= 0x061A { return true }       // Arabic
+    if c >= 0x064B && c <= 0x065F { return true }
+    if c == 0x0670 || c == 0x0711 { return true }
+    if c >= 0x06D6 && c <= 0x06DC { return true }
+    if c >= 0x06DF && c <= 0x06E4 { return true }
+    if c >= 0x06E7 && c <= 0x06E8 { return true }
+    if c >= 0x06EA && c <= 0x06ED { return true }
+    if c >= 0x0730 && c <= 0x074A { return true }       // Syriac
+    if c >= 0x07A6 && c <= 0x07B0 { return true }       // Thaana
+    if c >= 0x07EB && c <= 0x07F3 { return true }       // NKo
+    if c >= 0x0816 && c <= 0x082D { return true }       // Samaritan
+    if c >= 0x0859 && c <= 0x085B { return true }       // Mandaic
+    if c >= 0x08D3 && c <= 0x0903 { return true }       // Arabic ext, Devanagari signs
+    if c >= 0x093A && c <= 0x094F { return true }       // Devanagari matras
+    if c >= 0x0951 && c <= 0x0957 { return true }
+    if c >= 0x0962 && c <= 0x0963 { return true }
+    if c >= 0x0981 && c <= 0x0983 { return true }       // Bengali
+    if c >= 0x09BC && c <= 0x09CD { return true }
+    if c >= 0x09C7 && c <= 0x09C8 { return true }
+    if c >= 0x09CB && c <= 0x09CD { return true }
+    if c == 0x09D7 { return true }
+    if c >= 0x09E2 && c <= 0x09E3 { return true }
+    if c >= 0x0A01 && c <= 0x0A03 { return true }       // Gurmukhi
+    if c >= 0x0A3C && c <= 0x0A4D { return true }
+    if c >= 0x0A70 && c <= 0x0A71 { return true }
+    if c >= 0x0A81 && c <= 0x0A83 { return true }       // Gujarati
+    if c >= 0x0ABC && c <= 0x0ACD { return true }
+    if c >= 0x0B01 && c <= 0x0B03 { return true }       // Oriya
+    if c >= 0x0B3C && c <= 0x0B4D { return true }
+    if c >= 0x0B82 && c <= 0x0B83 { return true }       // Tamil
+    if c >= 0x0BBE && c <= 0x0BCD { return true }
+    if c == 0x0BD7 { return true }
+    if c >= 0x0C00 && c <= 0x0C04 { return true }       // Telugu
+    if c >= 0x0C3E && c <= 0x0C56 { return true }
+    if c >= 0x0C81 && c <= 0x0C83 { return true }       // Kannada
+    if c >= 0x0CBC && c <= 0x0CD6 { return true }
+    if c >= 0x0D00 && c <= 0x0D03 { return true }       // Malayalam
+    if c >= 0x0D3B && c <= 0x0D4D { return true }
+    if c == 0x0D57 { return true }
+    if c >= 0x0D81 && c <= 0x0D83 { return true }       // Sinhala
+    if c >= 0x0DCA && c <= 0x0DDF { return true }
+    if c >= 0x0DF2 && c <= 0x0DF3 { return true }
+    if c >= 0x0E31 && c <= 0x0E3A { return true }       // Thai
+    if c >= 0x0E47 && c <= 0x0E4E { return true }
+    if c >= 0x0EB1 && c <= 0x0EBC { return true }       // Lao
+    if c >= 0x0EC8 && c <= 0x0ECD { return true }
+    if c >= 0x0F18 && c <= 0x0F19 { return true }       // Tibetan
+    if c >= 0x0F35 && c <= 0x0F39 { return true }
+    if c >= 0x0F71 && c <= 0x0F84 { return true }
+    if c >= 0x0F86 && c <= 0x0F87 { return true }
+    if c >= 0x0F8D && c <= 0x0FBC { return true }
+    if c == 0x0FC6 { return true }
+    if c >= 0x102B && c <= 0x103E { return true }       // Myanmar
+    if c >= 0x1056 && c <= 0x1059 { return true }
+    if c >= 0x105E && c <= 0x1060 { return true }
+    if c >= 0x1062 && c <= 0x1064 { return true }
+    if c >= 0x1067 && c <= 0x106D { return true }
+    if c >= 0x1071 && c <= 0x1074 { return true }
+    if c >= 0x1082 && c <= 0x108D { return true }
+    if c == 0x108F { return true }
+    if c >= 0x109A && c <= 0x109D { return true }
+    if c >= 0x17B4 && c <= 0x17D3 { return true }       // Khmer
+    if c == 0x17DD { return true }
+    if c >= 0x180B && c <= 0x180D { return true }       // Mongolian
+    if c >= 0x1885 && c <= 0x1886 { return true }
+    if c == 0x18A9 { return true }
+    if c >= 0x1AB0 && c <= 0x1AFF { return true }       // combining marks extended
+    if c >= 0x1DC0 && c <= 0x1DFF { return true }       // combining marks supplement
+    if c >= 0x20D0 && c <= 0x20FF { return true }       // marks for symbols
+    if c >= 0xFE20 && c <= 0xFE2F { return true }       // combining half marks
     false
 }
 
 pub fn is_digit(c: u32) -> bool { c >= 0x30 && c <= 0x39 }
 
-/// Digits 0-9, or any Unicode digit block (approximate for non-ASCII).
+/// Digits 0-9, or any Unicode Number scalar (Arabic-Indic, Devanagari, Thai, full-width, ...).
 pub fn is_number(c: u32) -> bool {
-    is_digit(c) || (c >= 0x0660 && c <= 0x0669) || (c >= 0x09E6 && c <= 0x09EF) || (c >= 0x0966 && c <= 0x096F)
+    if is_digit(c) { return true }
+    if c < 0x80 { return false }
+    std.text.is_alphanumeric(std.text.Char(c)) && !std.text.is_alphabetic(std.text.Char(c))
 }
 
 /// Whether text says something in words: at least a fifth of what isn't space is letters.
@@ -84,6 +217,8 @@ pub fn has_words(text: str) -> bool {
 }
 
 /// Enough prose for a vector: `has_words`, and at least four words with a letter in them.
+/// Scripts written without spaces count each character as a word, so a Chinese, Japanese,
+/// Korean or Thai sentence reaches the same threshold as four spaced-out English words.
 pub fn has_prose(text: str) -> bool {
     if !has_words(text) { return false }
     let words: u64 = 0
@@ -99,7 +234,13 @@ pub fn has_prose(text: str) -> bool {
             word_has_letter = false
         } else {
             in_word = true
-            if is_letter(c) { word_has_letter = true }
+            if is_letter(c) {
+                word_has_letter = true
+                if is_unspaced_script(c) {
+                    words += 1
+                    if words >= 4 { return true }
+                }
+            }
         }
     }
     if in_word && word_has_letter {
@@ -140,6 +281,9 @@ pub fn snippet(text: str, terms: [str], words: u64 = 12) -> Option<str> {
     if mut_start > 0 || (mut_start == 0 && hay.len > 0 && is_space_byte(hay.byte(0)) && hit > 0) {
         mut_start += 1
     }
+    // Byte-wise scanning can land inside a multi-byte scalar (for example CJK text with no
+    // spaces); snap both ends to character boundaries before slicing.
+    mut_start = hay.floor_char_boundary(mut_start)
     let mut_end = hit
     let after: u64 = 0
     let want: u64 = if words > before { words - before } else { 1 }
@@ -147,6 +291,7 @@ pub fn snippet(text: str, terms: [str], words: u64 = 12) -> Option<str> {
         if is_space_byte(hay.byte(mut_end)) { after += 1 }
         mut_end += 1
     }
+    mut_end = hay.floor_char_boundary(mut_end)
     let out: str = ""
     if mut_start > 0 { out.push("…") }
     out.push(hay[mut_start..mut_end].clone())
@@ -193,8 +338,90 @@ test "snippet marks nothing but finds the first term inside text" {
     assert snippet(text, ["walrus"], 6) is .None
 }
 
+test "snippet handles multi-byte text without splitting scalars" {
+    let fired = "消息队列重试机制说明：当网络超时后按指数退避重新发送，并记录每次失败的详细信息。"
+    let s = snippet(fired, ["退避"], 8)
+    assert s is .Some(v) && v.contains("退避")
+    let near_end = "前文前文前文前文前文前文中文结尾退避"
+    let e = snippet(near_end, ["结尾"], 6)
+    assert e is .Some(v) && v.contains("结尾")
+    assert snippet("只有中文没有空格的一段连续文本用于测试截断边界不会崩溃", ["中文"], 6) is .Some(v) && v.contains("中文")
+}
+
 test "inflects detects Indic and Arabic scripts" {
     assert inflects("\u{0995}\u{09C1}\u{09AE}")
     assert inflects("\u{0645}\u{062F}\u{0631}\u{0633}")
     assert !inflects("school")
+}
+
+test "letters and numbers follow Unicode across scripts, not emoji" {
+    // Letters of spaced and unspaced scripts.
+    assert is_letter('\u{4E2D}')           // 中
+    assert is_letter('\u{65E5}')           // 日
+    assert is_letter('\u{D55C}')           // 한
+    assert is_letter('\u{0627}')           // ا
+    assert is_letter('\u{0915}')           // क
+    assert is_letter('\u{0995}')           // ক
+    assert is_letter('\u{0E01}')           // ก
+    assert is_letter('\u{0E31}')           // Thai mai han akat (a mark, stays in the word)
+    assert is_letter('\u{09BE}')           // Bengali aa sign (a mark)
+    assert is_letter('\u{093F}')           // Devanagari i sign (a mark)
+    assert is_letter('\u{0416}')           // Ж
+    // Emoji and punctuation are not letters or numbers.
+    assert !is_letter('\u{1F680}')         // 🚀
+    assert !is_letter('\u{1F9FE}')         // 🧾
+    assert !is_letter('\u{3002}')          // 。
+    assert !is_letter('\u{FF0C}')          // ，
+    // Unicode digits (Arabic-Indic, Devanagari, Thai, full-width).
+    assert is_number('\u{0661}')
+    assert is_number('\u{0967}')
+    assert is_number('\u{0E51}')
+    assert is_number('\u{FF11}')
+    assert !is_number('\u{1F680}')
+}
+
+test "has_words and has_prose recognise unspaced and marked scripts" {
+    assert has_words("发票报销流程说明")
+    assert has_words("日本語のメモ")
+    assert has_words("한국어 메모")
+    assert has_words("บันทึกภาษาไทย")
+    assert has_words("\u{0995}\u{09C1}\u{09AE}\u{09BF}\u{09B0}")
+    assert has_words("\u{0645}\u{0644}\u{0627}\u{062D}\u{0637}\u{0629}")
+    assert !has_words("🧾🚀🌟")
+    // Four Chinese characters are already four words; "one two three" is only three.
+    assert has_prose("发票报销流程说明")
+    assert has_prose("日本語のメモです")
+    assert has_prose("บันทึกภาษาไทย")
+    assert has_prose("one two three four")
+    assert !has_prose("one two three")
+    assert !has_prose("1234 5678 9012 3456")
+}
+
+test "prefix_word covers inflecting and unspaced scripts, query_terms keeps one-character words" {
+    assert prefix_word("কুমির")             // Bengali
+    assert prefix_word("مدرس")              // Arabic
+    // Unspaced scripts are split per character and matched as phrases, not prefixes.
+    assert !prefix_word("退款")
+    assert !prefix_word("日本語")
+    assert !prefix_word("환불")
+    assert !prefix_word("คืนเงิน")
+    assert !prefix_word("invoice")          // English stays a whole-word match
+    let zh = query_terms("退款")
+    assert zh.len() == 1u64 && zh[0u64] == "退款"
+    assert query_patterns(zh.view_of())[0u64] == "\"退 款\""
+    let en = query_terms("invoice payment")
+    assert en.len() == 2u64
+    assert query_patterns(en.view_of())[0u64] == "\"invoice\""
+    let bengali = query_terms("কুমির")
+    assert bengali.len() == 1u64
+    assert query_patterns(bengali.view_of())[0u64] == "\"কুমির\"*"
+}
+
+test "fts_text splits unspaced scripts into single-character tokens" {
+    assert fts_text("退款处理") == "退 款 处 理"
+    assert fts_text("invoice 退款处理 ok") == "invoice 退 款 处 理 ok"
+    assert fts_text("한국어 메모") == "한 국 어 메 모"
+    assert fts_text("請求書") == "請 求 書"
+    assert fts_text("plain english") == "plain english"
+    assert fts_text("🧾 invoice") == "🧾 invoice"
 }

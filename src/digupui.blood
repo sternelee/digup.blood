@@ -368,12 +368,10 @@ fn read_settings(path: str) -> GuiSettings needs { std.sys.Fs } {
                 if t.byte(0u64) == 35u8 { continue }
                 if t == "code=1" {
                     out.code = true
-                } else if t.len > 5u64 {
-                    let pre: str = t[0u64..5u64].clone()
-                    if pre == "root=" {
-                        let r = t[5u64..t.len].trim().clone()
-                        if r.len > 0u64 { out.roots.push(r) }
-                    }
+                } else if t.len > 5u64 && t.byte(0u64) == 114u8 && t.byte(1u64) == 111u8 && t.byte(2u64) == 111u8 && t.byte(3u64) == 116u8 && t.byte(4u64) == 61u8 {
+                    // "root=" is ASCII, so byte 5 is always a character boundary.
+                    let r = t[5u64..t.len].trim().clone()
+                    if r.len > 0u64 { out.roots.push(r) }
                 }
             }
         },

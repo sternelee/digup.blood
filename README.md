@@ -42,8 +42,19 @@ Core engine CLI with text embeddings and hybrid search:
   (wordWeight 2.0, code 1.0). Falls back to FTS5 keywords only (`--no-embed` or no model).
   The model defaults to `$DIGUP_MODELS/embeddinggemma-2-Q8_0.gguf` then
   `~/Library/Application Support/DigUp/Models/embeddinggemma-2-Q8_0.gguf`.
-- Store schema follows DigUp's `IndexStore` v5 tables (`meta`, `files`, `segments`, `fts`).
-  `bsqlite` is Pure Blood SQLite (FTS5 without `UNINDEXED` columns).
+- Store schema follows DigUp's `IndexStore` tables (`meta`, `files`, `segments`, `fts`);
+  schema 6 prepares FTS text with `fts_text`, storing unspaced scripts (Chinese, Japanese,
+  Korean, Thai, Lao, Myanmar, Khmer) one character per token and turning their queries into
+  adjacent phrases, so a word inside a run of characters matches anywhere. Existing v5
+  indexes migrate in place on open. `bsqlite` is Pure Blood SQLite (FTS5 without `UNINDEXED`
+  columns).
+- **Multilingual keyword search**: Unicode-aware letter/number classification (with combining
+  marks kept inside words, so Bengali vowel signs, Devanagari matras, Thai tone marks and
+  Arabic harakat do not split a word); prefix matching for inflecting scripts (Indic, Arabic);
+  one-character Chinese/Japanese/Korean/Thai terms kept instead of dropped as too short;
+  prose detection counts unspaced characters as words so CJK/Thai text also gets vectors; and
+  `\uXXXX` surrogate pairs in notebooks decode to real scalars. Emoji are separators in the
+  FTS tokenizer, so an emoji-only query matches nothing.
 - **Code search** (`--code`): reads source files, repo docs and settings as stretches of whole
   lines (natural breaks at block starts / blank lines, repo-relative title, generated/minified/
   key files skipped), stores line spans and summaries in `code.sqlite` beside the main DB.

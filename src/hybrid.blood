@@ -50,12 +50,17 @@ pub fn query_terms(text: str) -> Vec<str> {
     let norm = std.text.lower(normalized(text))
     let word: str = ""
     let chars: u64 = 0
+    let only: u32 = 0u32
     for c: u32 in norm.chars() {
         if is_letter(c) || is_number(c) {
             std.text.push_scalar(mut word, c)
             chars += 1
+            only = c
         } else if word.len > 0 {
-            if chars >= 2 && !list_has(STOPWORDS, word) && !vec_has_str(out.view_of(), word) {
+            // One-letter words are noise in spaced scripts, but one character is a whole word
+            // in Chinese, Japanese, Korean, Thai and the other unspaced scripts.
+            let keep = chars >= 2 || (chars == 1 && is_unspaced_script(only))
+            if keep && !list_has(STOPWORDS, word) && !vec_has_str(out.view_of(), word) {
                 out.push(word.clone())
             }
             word = ""
@@ -63,7 +68,8 @@ pub fn query_terms(text: str) -> Vec<str> {
         }
     }
     if word.len > 0 {
-        if chars >= 2 && !list_has(STOPWORDS, word) && !vec_has_str(out.view_of(), word) {
+        let keep = chars >= 2 || (chars == 1 && is_unspaced_script(only))
+        if keep && !list_has(STOPWORDS, word) && !vec_has_str(out.view_of(), word) {
             out.push(word.clone())
         }
     }
@@ -89,8 +95,8 @@ pub fn is_lookup(terms: [str]) -> bool {
 pub fn query_patterns(terms: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for t in terms {
-        let star = if inflects(t) { "*" } else { "" }
-        out.push("\"${t}\"${star}")
+        let star = if prefix_word(t) { "*" } else { "" }
+        out.push("\"${fts_text(t)}\"${star}")
     }
     out
 }

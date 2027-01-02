@@ -177,12 +177,24 @@ pub fn document_prompt(title: Option<str>, text: str) -> str {
 pub const CODE_QUERY_PREFIX: str = "code:"
 
 /// What's typed after "code:" ("" for "code:" alone), or None for a search that isn't one of code.
+/// The prefix is matched byte by byte (ASCII, case-insensitive): slicing the first 5 bytes of a
+/// multi-byte query such as Chinese would split a UTF-8 scalar and trap.
 pub fn code_query_text(query: str) -> Option<str> {
     let trimmed = query.trim()
-    if trimmed.len < CODE_QUERY_PREFIX.len { return .None }
-    let prefix: str = trimmed[0..CODE_QUERY_PREFIX.len].clone()
-    if std.text.ascii_lower_str(prefix) != CODE_QUERY_PREFIX { return .None }
+    if !has_code_prefix(trimmed) { return .None }
     .Some(trimmed[CODE_QUERY_PREFIX.len..trimmed.len].trim())
+}
+
+priv fn has_code_prefix(s: str) -> bool {
+    if s.len < CODE_QUERY_PREFIX.len { return false }
+    let i: u64 = 0
+    while i < CODE_QUERY_PREFIX.len {
+        let b = s.byte(i)
+        let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower != CODE_QUERY_PREFIX.byte(i) { return false }
+        i += 1
+    }
+    true
 }
 
 test "FileKind round-trips through its string" {
@@ -210,4 +222,10 @@ test "code_query_text splits the code: prefix" {
     assert code_query_text("code:") == .Some("")
     assert code_query_text("coded") == .None
     assert code_query_text("code") == .None
+    assert code_query_text("CODE: 你好 世界") == .Some("你好 世界")
+    // Multi-byte queries longer than the prefix must not slice inside a scalar.
+    assert code_query_text("你好") == .None
+    assert code_query_text("你好世界") == .None
+    assert code_query_text("lease 发票") == .None
+    assert code_query_text("你 code: retry") == .None
 }

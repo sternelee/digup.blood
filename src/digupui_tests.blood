@@ -263,6 +263,10 @@ test "settings file round-trips roots and the code flag" {
         write_settings(path.clone(), ["/Users/me/Docs".clone(), "/Users/me/Pics".clone()], true)
         let got = read_settings(path.clone())
         assert got.roots.len() == 2u64 && got.roots[0u64] == "/Users/me/Docs" && got.roots[1u64] == "/Users/me/Pics" && got.code
+        // Hand-edited configs can hold UTF-8 roots and unknown lines; neither may slice inside a scalar.
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("code=1\nroot=/Users/me/文档/发票\n说明=中文注释行\nroot=/Users/me/图片\n"))?
+        let uni = read_settings(path.clone())
+        assert uni.roots.len() == 2u64 && uni.roots[0u64] == "/Users/me/文档/发票" && uni.roots[1u64] == "/Users/me/图片" && uni.code
         let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
     }
 }
@@ -317,5 +321,56 @@ test "index_stage indexes a folder into the main and code indexes" {
         assert ok2 && note2.contains("code:")
         assert file_size("${root}/code.sqlite") > 0u64
         let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { _ => false }
+    }
+}
+
+test "Chinese queries search the main index instead of trapping on the code: prefix" {
+    let s = State { query: "退款 流程".clone() }
+    apply_msg(mut s, .Submit, zrowui_ui.UiEvent.empty())
+    assert s.outbox.len() == 1u64
+    if s.outbox[0u64] is .Search { seq, text, is_code, .. } {
+        assert seq == 1u64 && text == "退款 流程" && !is_code
+    } else {
+        assert false
+    }
+    let s2 = State { query: "发票 报销".clone() }
+    apply_msg(mut s2, .Submit, zrowui_ui.UiEvent.empty())
+    if s2.outbox[0u64] is .Search { text, is_code, .. } {
+        assert text == "发票 报销" && !is_code
+    } else {
+        assert false
+    }
+    let s3 = State { query: "CODE: 发票".clone() }
+    apply_msg(mut s3, .Submit, zrowui_ui.UiEvent.empty())
+    if s3.outbox[0u64] is .Search { text, is_code, .. } {
+        assert text == "发票" && is_code
+    } else {
+        assert false
+    }
+}
+
+test "typing non-Latin text into the command bar renders and emits Query" {
+    provide { zrowui_ui.Headless, std.sys.Host } {
+        let sess = zrowui_ui.AppSession.new<Msg>(zrowui_ui.AppConfig.default_with("DigUp", 920u32, 580u32)) catch { _ => { assert false; return } }
+        defer sess.close()
+        sess.mount(main_view(State {}))
+        let _ = sess.step_frame() catch { _ => { assert false; return } }
+        let id: u32 = 2_166_136_261u32
+        for i in 0u64..5u64 { id = (id ^ "query".byte(i).to_u32()).wrapping_mul(16_777_619u32) }
+        // Chinese, Japanese, Korean, Arabic, Devanagari, Thai, Bengali, emoji and combining marks.
+        let samples: [str; 8] = [
+            "发票 你好", "請求書 メモ", "환불 절차", "استرداد الفواتير",
+            "धनवापसी प्रक्रिया", "คืนเงิน", "কুমিরের গল্প", "🧾 invoice 🚀",
+        ]
+        for sample in samples {
+            let msgs = sess.type_text(id | 1u32, sample)
+            assert msgs.len() >= 1u64
+            let saw = false
+            for m in msgs.view_of() {
+                if m is .Query { saw = true }
+            }
+            assert saw
+            let _ = sess.step_frame() catch { _ => { assert false; return } }
+        }
     }
 }

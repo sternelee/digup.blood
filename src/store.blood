@@ -1,8 +1,9 @@
 /// The on-disk index: one SQLite file with files, their segments (fp16 vectors later) and an FTS5 table.
-/// Schema follows DigUp's IndexStore v5 (same tables and columns).
+/// Schema 6 follows DigUp's IndexStore tables and columns; FTS text is prepared by `fts_text`
+/// so scripts written without spaces are stored one character per token (v5 → v6 migrates in place).
 namespace digup
 
-pub const SCHEMA_VERSION: i64 = 5
+pub const SCHEMA_VERSION: i64 = 6
 
 pub struct SearchHit {
     pub path: str,
@@ -45,10 +46,47 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
         let _ = db.exec("CREATE TABLE segments(id INTEGER PRIMARY KEY, file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, kind TEXT NOT NULL, modality TEXT NOT NULL, loc REAL, loc_end REAL, excerpt TEXT, vec BLOB)")?
         let _ = db.exec("CREATE INDEX segments_file ON segments(file)")?
         let _ = db.exec("CREATE VIRTUAL TABLE fts USING fts5(name, body, tokenize = 'porter unicode61 remove_diacritics 2')")?
-        let _ = db.exec("PRAGMA user_version = 5")?
+        let _ = db.exec("PRAGMA user_version = 6")?
+    } else if version == 5 {
+        migrate_fts_v6(mut db)?
     } else {
         fail bsqlite.Error.Unsupported
     }
+}
+
+/// v5 stored unspaced-script text as the tokenizer saw it (whole runs of CJK/Thai/... as one
+/// token), so a word inside a run was not found. Re-tokenize the stored FTS text in place:
+/// the virtual table keeps the original name/body columns, so nothing has to be re-crawled.
+priv struct FtsRow { pub id: i64, pub name: str, pub body: str }
+
+priv fn migrate_fts_v6(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows: Vec<FtsRow> = []
+    let rs = db.query("SELECT rowid, name, body FROM fts")?
+    let i: u64 = 0
+    while i < rs.len() {
+        if rs.get(i) is .Some(row) {
+            let id = match row.vals.get_view(0) {
+                .Some(v) => v.as_i64() ?? 0i64,
+                .None => 0i64,
+            }
+            let name = match row.vals.get_view(1) {
+                .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => "" },
+                .None => "",
+            }
+            let body = match row.vals.get_view(2) {
+                .Some(v) => match v.as_str() { .Some(s) => s.clone(), .None => "" },
+                .None => "",
+            }
+            rows.push(FtsRow { id, name, body })
+        }
+        i += 1u64
+    }
+    let _ = db.exec("DROP TABLE fts")?
+    let _ = db.exec("CREATE VIRTUAL TABLE fts USING fts5(name, body, tokenize = 'porter unicode61 remove_diacritics 2')")?
+    for r in rows.view_of() {
+        let _ = db.exec_params("INSERT INTO fts(rowid, name, body) VALUES(?, ?, ?)", [bsqlite.OwnedVal.Int(r.id), bsqlite.OwnedVal.text(fts_text(r.name.clone())), bsqlite.OwnedVal.text(fts_text(r.body.clone()))])?
+    }
+    let _ = db.exec("PRAGMA user_version = 6")?
 }
 
 pub fn get_meta(mut db: bsqlite.Database, key: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -94,7 +132,7 @@ pub fn insert_segment(mut db: bsqlite.Database, file_id: i64, kind: SegmentKind,
     ])?
     let id = bsqlite.Database.last_insert_rowid(db)
     let _ = db.exec_params("INSERT INTO fts(rowid, name, body) VALUES(?, ?, ?)", [
-        bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(name_words), bsqlite.OwnedVal.text(body),
+        bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(fts_text(name_words.clone())), bsqlite.OwnedVal.text(fts_text(body.clone())),
     ])?
     id
 }
@@ -119,8 +157,12 @@ pub fn match_expression(query: str) -> str {
 priv fn append_term(mut out: str, word: str) {
     if out.len > 0 { out.push(" ") }
     out.push("\"")
-    out.push(word)
+    // Unspaced scripts are indexed one character per token, so the query word is split the
+    // same way and becomes an adjacent phrase: "退款" finds "退款处理流程" anywhere in it.
+    out.push(fts_text(word))
     out.push("\"")
+    // Inflecting scripts match as prefixes, so "কুমির" finds "কুমিরের".
+    if prefix_word(word) { out.push("*") }
 }
 
 /// Keyword search over the FTS5 table, best bm25 first.
@@ -197,4 +239,51 @@ test "store creates schema, writes a file and segments, and finds them by keywor
 test "match_expression quotes words and drops operators" {
     let e = match_expression("retry  failed-call (backoff)")
     assert e == "\"retry\" \"failed\" \"call\" \"backoff\""
+    // Unspaced scripts are split per character so a word inside a run of characters is found.
+    assert match_expression("退款 发票") == "\"退 款\" \"发 票\""
+    assert match_expression("কুমির") == "\"কুমির\"*"
+}
+
+test "keyword search handles unspaced and marked scripts" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        let c = Candidate { path: "/docs/unicode.md", kind: .Doc, size: 10, mtime: 0.0, inode: 1, device: 1 }
+        let fid = upsert_file(mut db, c, "done", .None)?
+        let body = "中文笔记：发票报销流程和退款处理说明。日本語のメモ：請求書の支払い。한국어 메모: 청구서 결제와 환불 절차。ملاحظة عربية: إجراءات دفع الفواتير استرداد。हिंदी नोट: चालान भुगतान और धनवापसी प्रक्रिया। บันทึกภาษาไทย: ขั้นตอนการชำระใบแจ้งหนี้และการคืนเงิน বাংলা: কুমিরের গল্প"
+        let _ = insert_segment(mut db, fid, .Chunk, .None, .None, .None, .Some(body.clone()), "unicode.md", body, [])?
+        assert keyword_search(mut db, "退款", 10)?.len() == 1
+        assert keyword_search(mut db, "发票", 10)?.len() == 1
+        assert keyword_search(mut db, "환불", 10)?.len() == 1
+        assert keyword_search(mut db, "請求書", 10)?.len() == 1
+        assert keyword_search(mut db, "धनवापसी", 10)?.len() == 1
+        assert keyword_search(mut db, "คืนเงิน", 10)?.len() == 1
+        assert keyword_search(mut db, "استرداد", 10)?.len() == 1
+        assert keyword_search(mut db, "কুমির", 10)?.len() == 1
+        assert keyword_search(mut db, "zzz", 10)?.len() == 0
+    }
+}
+
+
+test "schema v5 upgrade re-tokenizes existing keyword rows for unspaced scripts" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        // The v5 schema, before unspaced scripts were split into single-character tokens.
+        let _ = db.exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE files(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL NOT NULL, inode INTEGER NOT NULL, device INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', detail TEXT, info TEXT, indexed_at REAL)")?
+        let _ = db.exec("CREATE INDEX files_inode ON files(device, inode)")?
+        let _ = db.exec("CREATE INDEX files_state ON files(state, kind)")?
+        let _ = db.exec("CREATE TABLE segments(id INTEGER PRIMARY KEY, file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, kind TEXT NOT NULL, modality TEXT NOT NULL, loc REAL, loc_end REAL, excerpt TEXT, vec BLOB)")?
+        let _ = db.exec("CREATE INDEX segments_file ON segments(file)")?
+        let _ = db.exec("CREATE VIRTUAL TABLE fts USING fts5(name, body, tokenize = 'porter unicode61 remove_diacritics 2')")?
+        let _ = db.exec("INSERT INTO files(id, path, kind, size, mtime, inode, device, state) VALUES(1, '/docs/old.md', 'doc', 10, 0, 1, 1, 'done')")?
+        let _ = db.exec("INSERT INTO segments(id, file, kind, modality, excerpt) VALUES(1, 1, 'chunk', 'text', '发票报销流程和退款处理说明')")?
+        let _ = db.exec("INSERT INTO fts(rowid, name, body) VALUES(1, 'old.md', '发票报销流程和退款处理说明')")?
+        let _ = db.exec("PRAGMA user_version = 5")?
+        init_schema(mut db)?
+        let hits = keyword_search(mut db, "退款", 10)?
+        assert hits.len() == 1u64 && hits[0u64].excerpt is .Some("发票报销流程和退款处理说明")
+    }
 }
